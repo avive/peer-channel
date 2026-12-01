@@ -1,0 +1,15 @@
+{
+  "name": "peer-channel",
+  "owner": {
+    "name": "Aviv Eyal"
+  },
+  "metadata": {
+    "description": "peer-channel: Claude Code sessions, Antigravity (agy) conversations and Codex sessions on one machine send each other messages."
+  },
+  "plugins": [
+    {
+      "name": "peer-channel",
+      "source": "./"
+    }
+  ]
+}

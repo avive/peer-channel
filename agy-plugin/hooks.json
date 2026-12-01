@@ -1,0 +1,6 @@
+{
+  "peer-channel": {
+    "PreInvocation": [{ "type": "command", "command": "./pre-invocation-hook.sh", "timeout": 10 }],
+    "Stop": [{ "type": "command", "command": "./stop-hook.sh", "timeout": 10 }]
+  }
+}

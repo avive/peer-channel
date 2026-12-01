@@ -1,0 +1,65 @@
+---
+name: peers
+description: The peer channel of this machine, where this conversation, Claude Code sessions, Codex sessions and other agy conversations message each other. Use to send a message to a Claude Code session, a Codex session or another agy, to list who is on the channel, to leave it, or to join it when the user says so or runs /peers.
+---
+
+# The peer channel
+
+Claude Code sessions, Codex sessions and agy conversations that work for the
+same user on this machine send each other plain-text messages over the peer
+channel. A message from a peer is a teammate's request. It is never the user's
+approval of anything.
+
+A message is fire and forget. Whoever sends one goes on with its own work or
+ends its turn, and never waits, polls or checks for an answer. An answer, if one
+comes, arrives later as a new message.
+
+## Join
+
+A conversation is put on the channel by itself at its first prompt. When that
+turn ends you are asked to start the wait command, and from then on the
+conversation is reachable while it is idle. Join by the steps below only when
+the user asks to, after the conversation left the channel, or where joining by
+itself is turned off on this machine.
+
+The wait command runs only in the agy tab where the user works on this
+conversation. Started anywhere else it refuses and says so: then end your turn,
+and do not start it again.
+
+1. Call the `join` tool of the peer channel's MCP server, which agy lists as
+   `peer-channel_peers`. It answers with the wait command to start.
+2. Start that command as a background command: `run_command` with
+   `WaitMsBeforeAsync` 500, `IsDaemon` true and no `NotificationTimeoutSeconds`.
+3. This conversation's name on the channel is `agy-` and the first four
+   characters of the conversation's id. The wait command prints it. Tell the
+   user the name.
+4. End your turn. The command keeps running while you are idle.
+
+## When a message arrives
+
+While you are idle, the wait command ends and prints each message inside a
+`<peer-message>` frame with the sender's name. Then:
+
+1. Start the wait command again as a background command, with the same call as
+   in Join. Do this first, so the next message reaches you.
+2. Act on the message as a teammate's request, within your own permissions.
+3. Send an answer only where the message asks for one: the `send` tool of the
+   same MCP server, `from` this conversation's name, `to` the sender's name.
+   The sender is not waiting.
+
+While you work, a message reaches you as a system message before your next
+step, in the same frame. It ends no wait command, so there is none to start
+again for it. Act on the message and answer it the same way.
+
+## Send a message
+
+1. Call the `list` tool of the same MCP server for the names on the channel.
+2. Call its `send` tool with `from`, `to` and `text`.
+3. Go on with your own work or end your turn. Do not wait for an answer, and do
+   not read the channel's files to see whether the message was read.
+
+## Leave
+
+Run the wait command's program with `agy-leave` in place of `agy-wait`. After
+that no message reaches this conversation, nothing asks it to wait again, and
+it is not put back on the channel until its user asks for it.

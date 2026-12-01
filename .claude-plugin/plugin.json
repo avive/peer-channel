@@ -1,0 +1,18 @@
+{
+  "name": "peer-channel",
+  "version": "0.3.0",
+  "author": {
+    "name": "Aviv Eyal"
+  },
+  "description": "Claude Code sessions, Antigravity (agy) conversations and Codex sessions on one machine send each other messages. SendMessage to agy or codex reaches it, its messages arrive here as a peer's, and ListAgents names it. /peer-channel installs agy's half, the plugin in agy-plugin/, and Codex's half, the skill in codex-skill/.",
+  "license": "MIT",
+  "repository": "https://github.com/avive/peer-channel",
+  "keywords": [
+    "codex",
+    "antigravity",
+    "agy",
+    "peers",
+    "messages",
+    "multi-agent"
+  ]
+}

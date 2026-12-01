@@ -1,0 +1,14 @@
+{
+  "name": "peer-channel-dev",
+  "private": true,
+  "description": "The tools that check peer-channel. The plugin itself has no dependency, so this file is kept out of the plugin's root, where Claude Code would install its packages into every user's copy.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "check": "tsc -p . && claude plugin validate .. && claude plugin test .. && agy plugin validate --strict ../agy-plugin"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}
