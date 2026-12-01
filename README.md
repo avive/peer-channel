@@ -3,6 +3,8 @@
 Claude Code sessions, Antigravity (agy) conversations and Codex sessions on one
 machine send each other messages.
 
+Announced in [this post on X](https://x.com/avive/status/2127799805426483698).
+
 Claude Code sessions already message each other with `SendMessage`. An agy
 conversation and a Codex session run on other harnesses, so nothing reaches
 them. peer-channel puts all three on one peer channel:
