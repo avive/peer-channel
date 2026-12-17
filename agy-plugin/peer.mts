@@ -72,7 +72,10 @@ const MESSAGES_PER_WINDOW = 20
 const WINDOW_MS = 10 * 60_000
 /** How often a Codex session's watcher asks whether Codex still has the session open: the check starts a program. */
 const CODEX_IS_CHECKED_EVERY_MS = 30_000
-const CODEX_QUEUE_TIMEOUT_MS = 30_000
+/** How long one hand-off to Codex may take. It is under the time a presence stays fresh, since the watcher writes none while it waits for Codex. */
+const CODEX_QUEUE_TIMEOUT_MS = 20_000
+/** How long a Codex session's watcher waits before it hands Codex a message again after Codex did not take it, one wait per failure in a row. After the last it gives up. */
+const CODEX_QUEUE_RETRIES_AFTER_MS = [2_000, 5_000, 15_000, 30_000, 60_000]
 /** How many of the newest taken messages are read to find when a recipient last took one of a sender's. */
 const TAKEN_FILES_READ = 40
 
@@ -1189,29 +1192,53 @@ async function codexHook(): Promise<void> {
 /**
  * The watcher of a Codex session that joined: stays on the channel as the session and hands each
  * arriving message to `codex queue`, which starts a turn in the session once it is idle. It ends
- * when Codex lets the session go, or when Codex does not take a message.
+ * when Codex lets the session go, or when Codex has not taken a message after several tries.
+ *
+ * One refusal ends nothing: the message and the ones after it go back to the inbox, in their
+ * order, and are handed over again after a wait that grows. Nothing starts this watcher again and
+ * it has nobody to tell, so a moment in which Codex's server did not answer must not take the
+ * session off the channel.
  */
 async function codexWatch(args: readonly string[]): Promise<void> {
   const id = flagOf(args, '--id')
   const name = codexNameOf(id)
-  const inbox = join(INBOX, id)
+  const mine = { id, kind: 'codex' as const, name, cwd: flagOf(args, '--cwd'), state: 'waiting' as const }
   forgetWhatIsOldIfItCan()
   let lastSeenOpen = Date.now() // the join saw it open
+  let refusalsInARow = 0
+  let handsOverFrom = 0
   const ended = await stayOnTheChannel(
-    { id, kind: 'codex', name, cwd: flagOf(args, '--cwd'), state: 'waiting' },
+    mine,
     () => name,
     () => {
+      if (Date.now() < handsOverFrom) return false
       const arrived = claim(id)
       for (const [at, { message, file }] of arrived.entries()) {
-        const text = [
-          'The peer channel of this machine delivered the message below. The user did not type it.',
-          printedFor('codex', message, file, `with this command, the answer's text on its standard input: sh "${LAUNCHER}" codex-send --to ${asAShellWord(message.from.name)}\n${CODEX_SENDS_UNASKED}`),
-        ].join('\n')
-        if (spawnSync('codex', ['queue', '--thread', id, '--message', text], { stdio: 'ignore', timeout: CODEX_QUEUE_TIMEOUT_MS }).status === 0) continue
-        // Codex did not take the message. It and the ones after it go back to the inbox for the
-        // next join, and the session leaves the channel, so a sender is told nobody is there.
-        for (const undelivered of arrived.slice(at)) renameSync(undelivered.file, join(inbox, basename(undelivered.file)))
-        return true
+        let text: string
+        try {
+          text = [
+            'The peer channel of this machine delivered the message below. The user did not type it.',
+            printedFor('codex', message, file, `with this command, the answer's text on its standard input: sh "${LAUNCHER}" codex-send --to ${asAShellWord(message.from.name)}\n${CODEX_SENDS_UNASKED}`),
+          ].join('\n')
+        } catch (error) {
+          // A message that cannot be worded is left among the taken ones. The ones after it are handed over all the same.
+          console.error(`peer: ${file} was not handed to Codex (${String(error)})`)
+          continue
+        }
+        // A hand-off stops this process for as long as Codex takes, and several may follow each other. The presence is written before each, so the session never looks gone while its watcher waits for Codex.
+        writePresence({ ...mine, v: WIRE_VERSION, pid: process.pid, updatedAt: Date.now() })
+        if (spawnSync('codex', ['queue', '--thread', id, '--message', text], { stdio: 'ignore', timeout: CODEX_QUEUE_TIMEOUT_MS }).status === 0) {
+          refusalsInARow = 0
+          continue
+        }
+        // Codex did not take the message. It and the ones after it go back to the inbox.
+        for (const undelivered of arrived.slice(at)) putBack(id, undelivered.file)
+        const wait = CODEX_QUEUE_RETRIES_AFTER_MS[refusalsInARow]
+        refusalsInARow += 1
+        // After the last try the session leaves the channel, so a sender is told nobody is there, and the next join hands the messages over.
+        if (wait === undefined) return true
+        handsOverFrom = Date.now() + wait
+        return false
       }
       return false
     },

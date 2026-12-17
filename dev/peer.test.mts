@@ -466,3 +466,25 @@ test('a Codex session whose watcher was stopped is put back on the channel by it
   assert.equal(channel.presence(CODEX), undefined)
   assert.match(channel.run(['codex-list'], { env: codex.env }).stdout, /^This session left the peer channel\./)
 })
+
+test('a message Codex does not take at once is handed over again, and the session stays on the channel meanwhile', { skip: !hasLsof && 'lsof is not installed' }, async (t) => {
+  const channel = aChannel(t)
+  const codex = aCodex(t, channel)
+  channel.writePresence(SENDER, 'claude', 'sender')
+  await until('the stand-in for Codex holds the lock', () => spawnSync('lsof', ['-t', join(String(codex.env.CODEX_HOME), 'thread-writer-locks', `${CODEX}.lock`)], { encoding: 'utf8' }).stdout.trim() !== '')
+  assert.equal(channel.run(['codex-join'], { env: codex.env }).status, 0)
+  const watcher = Number(channel.presence(CODEX)?.pid)
+  channel.endsWithTheTest(watcher)
+
+  codex.refuse(true)
+  assert.equal(sendAs(channel, SENDER, 'codex-44d4', 'first').ok, true)
+  assert.equal(sendAs(channel, SENDER, 'codex-44d4', 'second').ok, true)
+  // Codex refuses the first, and both go back to the inbox in their order. The session is still on the channel.
+  await until('both messages are back in the inbox', () => codex.refusals() >= 1 && channel.waiting(CODEX).length === 2)
+  assert.equal(channel.presence(CODEX)?.pid, watcher)
+
+  codex.refuse(false)
+  await until('Codex was handed both messages', () => codex.queued().includes('first') && codex.queued().includes('second'), 12_000)
+  assert.ok(codex.queued().indexOf('first') < codex.queued().indexOf('second'))
+  assert.equal(channel.presence(CODEX)?.pid, watcher)
+})
