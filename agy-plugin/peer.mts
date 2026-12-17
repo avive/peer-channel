@@ -5,7 +5,8 @@
  * A session is on the channel while its presence file is fresh, and a message is one JSON file put
  * in the recipient's inbox folder. Every harness runs this one program:
  *
- * - Claude Code's peer-channel mod spawns `watch` for the session's life and calls `send`, `list` and `status`.
+ * - Claude Code's peer-channel mod keeps `watch` running for the session's life, starting it again
+ *   whenever it ends while the session lives, and calls `send`, `list` and `status`.
  * - An agy conversation keeps `agy-wait` running as a background command, which prints a waiting
  *   message and exits, so agy's harness wakes the agent. Its hook before every model call runs
  *   `agy-before`, which puts the conversation on the channel at its first model call and hands a
@@ -62,6 +63,8 @@ const AWAY_IS_NAMED_FOR_MS = 60 * 60_000
 const MAX_TEXT_CHARS = 100_000
 /** What the wait command prints of one message; the rest is read from the message's file. */
 const PRINTED_CHARS = 8_000
+/** How `watch` exits when another process took the session's presence over: whoever started it does not start it again at once. */
+const REPLACED_EXIT_CODE = 3
 /** How long the channel keeps a message's file, and the files of a session that is gone. */
 const KEPT_FOR_MS = 7 * 24 * 60 * 60_000
 /** One sender may put this many messages in one recipient's inbox per window: two agents answering each other stop here. */
@@ -201,6 +204,26 @@ function writePresence(presence: Presence): void {
 /** Removes the presence file only while it is still this process's own. */
 function removeOwnPresence(id: string): void {
   if (readPresence(id)?.pid === process.pid) rmSync(presencePath(id), { force: true })
+}
+
+/**
+ * The process that wrote a session's presence file last, `nobody` when there is no file, and
+ * `unknown` when the file is there and cannot be read as a presence now. A file that cannot be
+ * read tells nothing about who holds the session's place, so it ends no stay.
+ */
+function holderOf(id: string): number | 'nobody' | 'unknown' {
+  let text: string
+  try {
+    text = readFileSync(presencePath(id), 'utf8')
+  } catch (error) {
+    return isRecord(error) && error.code === 'ENOENT' ? 'nobody' : 'unknown'
+  }
+  try {
+    const found = JSON.parse(text) as unknown
+    return isPresence(found) ? found.pid : 'unknown'
+  } catch {
+    return 'unknown'
+  }
 }
 
 /** Whether the presence is as its process last wrote it: not away, and written recently enough for its state. */
@@ -467,6 +490,15 @@ function claim(id: string): Claimed[] {
   return taken
 }
 
+/** Puts a taken message back in `id`'s inbox, for a reader that could not hand it on: the next reader takes it. */
+function putBack(id: string, file: string): void {
+  try {
+    renameSync(file, join(INBOX, id, basename(file)))
+  } catch {
+    // The file stays among the taken ones, which the channel keeps for a week.
+  }
+}
+
 /**
  * Deletes what the channel has kept for over a week, for every session: messages, delivered or
  * never taken, and the presence and turn files of sessions that are gone. Every session has its own
@@ -647,8 +679,11 @@ function flagOf(args: readonly string[], flag: string): string {
   return value
 }
 
-/** How a stay on the channel ended: the poll said so, a signal or the parent's death, or another process took the session over. */
-type StayEnded = 'done' | 'stopped' | 'replaced'
+/**
+ * How a stay on the channel ended: the poll said so, a signal or the death of the process it lives
+ * for, another process took the session over, or the session left the channel on its user's word.
+ */
+type StayEnded = 'done' | 'stopped' | 'replaced' | 'left'
 
 /** Whether the process that started this one is gone: a parent that died hands its children to another process, so the parent's id changes. */
 function theParentIsGone(): () => boolean {
@@ -657,9 +692,14 @@ function theParentIsGone(): () => boolean {
 }
 
 /**
- * Keeps one session's presence fresh, calling `eachPoll` every second until it answers true. It also
+ * Keeps one session's presence fresh, calling `eachPoll` every second until it answers true. It
  * ends on a signal, when the process it lives for is gone (the one that started it, unless
- * `ownerIsGone` names another), and when another process took the presence over for the same session.
+ * `ownerIsGone` names another), when another process took the presence over for the same session,
+ * and when the session left the channel.
+ *
+ * Nothing else ends it. A presence file that is gone while the session did not leave is written
+ * again, and a poll that fails, as on a full disk, is tried again a second later: a stay that
+ * ended on either would take a living session off the channel with nobody told.
  */
 async function stayOnTheChannel(
   mine: Omit<Presence, 'v' | 'pid' | 'updatedAt'>,
@@ -669,6 +709,7 @@ async function stayOnTheChannel(
 ): Promise<StayEnded> {
   let lastBeat = 0
   let isStopping = false
+  let lastFailure = ''
   const stop = (): void => {
     isStopping = true
   }
@@ -677,35 +718,88 @@ async function stayOnTheChannel(
   process.on('SIGHUP', stop)
 
   while (!isStopping) {
-    if (ownerIsGone()) return 'stopped'
-    if (lastBeat !== 0 && readPresence(mine.id)?.pid !== process.pid) return 'replaced'
-    const now = Date.now()
-    if (now - lastBeat >= HEARTBEAT_MS) {
-      writePresence({ ...mine, v: WIRE_VERSION, name: nameNow(), pid: process.pid, updatedAt: now })
-      lastBeat = now
+    try {
+      if (ownerIsGone()) return 'stopped'
+      if (lastBeat !== 0) {
+        const holder = holderOf(mine.id)
+        if (typeof holder === 'number' && holder !== process.pid) return 'replaced'
+        if (holder === 'nobody') {
+          // A leave removes the presence, and marks the session first. With no mark the file went some other way.
+          if (existsSync(join(LEFT, mine.id))) return 'left'
+          lastBeat = 0
+        }
+      }
+      const now = Date.now()
+      if (now - lastBeat >= HEARTBEAT_MS) {
+        writePresence({ ...mine, v: WIRE_VERSION, name: nameNow(), pid: process.pid, updatedAt: now })
+        lastBeat = now
+      }
+      if (eachPoll()) return 'done'
+      lastFailure = ''
+    } catch (error) {
+      const failure = String(error)
+      if (failure !== lastFailure) console.error(`peer: a poll of the channel failed and is tried again (${failure})`)
+      lastFailure = failure
     }
-    if (eachPoll()) return 'done'
     await sleep(POLL_MS)
   }
   return 'stopped'
 }
 
-/** For Claude Code's mod: stays on the channel as the session and writes each arriving message as one JSON line. */
+/** The sweep of old files, which no session's joining waits on or fails with. */
+function forgetWhatIsOldIfItCan(): void {
+  try {
+    forgetWhatIsOld()
+  } catch (error) {
+    console.error(`peer: old files were not swept (${String(error)})`)
+  }
+}
+
+/**
+ * For Claude Code's mod: stays on the channel as the session and writes each arriving message as
+ * one JSON line. The mod starts it again whenever it ends while the session lives, so it exits
+ * with `REPLACED_EXIT_CODE` where another process holds the session's place, which is the one end
+ * that is not started again at once.
+ *
+ * A message whose line could not be written, because nobody reads this process any more, goes back
+ * to the inbox for the watcher that is started next.
+ */
 async function watch(args: readonly string[]): Promise<void> {
   const id = flagOf(args, '--id')
   const cwd = flagOf(args, '--cwd')
   const claudePid = Number(flagOf(args, '--claude-pid'))
-  forgetWhatIsOld()
+  forgetWhatIsOldIfItCan()
+  let nobodyReads = false
+  process.stdout.on('error', () => {
+    nobodyReads = true
+  })
   const ended = await stayOnTheChannel(
     { id, kind: 'claude', name: '', cwd, state: 'waiting' },
     () => claudeNameOf(claudePid, id, cwd),
     () => {
-      for (const { message } of claim(id)) process.stdout.write(`${JSON.stringify(message)}\n`)
+      if (nobodyReads) return true
+      for (const { message, file } of claim(id)) {
+        const notWritten = (): void => {
+          nobodyReads = true
+          putBack(id, file)
+        }
+        try {
+          process.stdout.write(`${JSON.stringify(message)}\n`, (error) => {
+            if (error !== undefined && error !== null) notWritten()
+          })
+        } catch {
+          notWritten()
+        }
+      }
       return false
     },
   )
-  // The session is over, so it leaves the channel at once and not when its presence goes stale.
-  if (ended === 'stopped') removeOwnPresence(id)
+  if (ended === 'replaced') {
+    process.exitCode = REPLACED_EXIT_CODE
+    return
+  }
+  // This watcher is over, so the session leaves the channel at once and not when its presence goes stale.
+  removeOwnPresence(id)
 }
 
 /** A message's text with the frame's own closing tag made harmless, so the text cannot end the frame early. */
@@ -736,6 +830,10 @@ function printedFor(reader: Kind, message: Message, file: string, howToAnswer: s
  * A wait that is stopped leaves the presence file in place: the conversation stays a member, off
  * the list once the presence goes stale, and its Stop hook has the wait started again. `agy-leave`
  * is what takes a conversation off the channel.
+ *
+ * A wait that ends with no message says why, since its end wakes the agent: one that a signal
+ * stopped from outside has the agent start it again at once, and one that another wait replaced
+ * asks for nothing.
  */
 async function agyWait(): Promise<void> {
   const id = process.env.ANTIGRAVITY_CONVERSATION_ID
@@ -760,13 +858,13 @@ async function agyWait(): Promise<void> {
   }
   // Starting the wait is the conversation's own word to be on the channel, also after it left.
   rmSync(join(LEFT, id), { force: true })
-  forgetWhatIsOld()
+  forgetWhatIsOldIfItCan()
   console.log(`On the peer channel as ${name}. Waiting for a message from a peer.`)
 
   const homePid = process.ppid
   let arrived: Claimed[] = []
   let itsHomeMoved = false
-  await stayOnTheChannel(
+  const ended = await stayOnTheChannel(
     { id, kind: 'agy', name, cwd: process.cwd(), state: 'waiting' },
     () => name,
     () => {
@@ -781,6 +879,17 @@ async function agyWait(): Promise<void> {
   )
   if (itsHomeMoved) {
     console.log(`The wait command has ended: this conversation's user went on with it in another agy tab, which takes its messages from here. Nothing to start again in this one. End your turn.`)
+    return
+  }
+  if (ended === 'replaced') {
+    console.log(`The wait command has ended: another wait command was started for this conversation (${name}) and keeps it on the peer channel. Nothing to start again.`)
+    return
+  }
+  // A signal stopped the wait while its agy process lives, and no leave asked for that: the agent is woken by this end, and is the one who can start it again.
+  if (ended === 'stopped' && process.ppid === homePid && !existsSync(join(LEFT, id))) {
+    console.log(
+      `The wait command was stopped from outside before a message arrived, so no peer can reach this conversation (${name}) while it is idle. Nothing is lost: a message sent meanwhile waits in its inbox. Start the wait again now. ${HOW_TO_WAIT}`,
+    )
     return
   }
   if (arrived.length === 0) return
@@ -851,11 +960,13 @@ function leave(id: string, name: string): void {
   mkdirSync(LEFT, { recursive: true })
   writeFileSync(join(LEFT, id), '')
   const running = readPresence(id)
-  // Only a waiting presence names a process that is still its own, a watcher or a wait command. In
-  // the other states it holds the id of a short command that has ended, which any process may have
-  // by now. A signal can also be refused, as from inside a sandbox. Either way the presence file
-  // goes, and a watcher or a wait ends by itself within a second once its presence is gone.
-  if (running !== undefined && running.state === 'waiting' && running.pid !== process.pid) {
+  // Only a waiting presence that is fresh names a process that is still its own, a watcher or a
+  // wait command that wrote it seconds ago. In the other states it holds the id of a short command
+  // that has ended, and a stale one the id of a watcher or a wait that is gone: any process may
+  // have that id by now, and must not be sent a signal meant for another. A signal can also be
+  // refused, as from inside a sandbox. Either way the presence file goes, and a watcher or a wait
+  // ends by itself within a second once its presence is gone.
+  if (running !== undefined && running.state === 'waiting' && running.pid !== process.pid && isFresh(running, Date.now())) {
     try {
       process.kill(running.pid, 'SIGTERM')
     } catch {
@@ -1084,7 +1195,7 @@ async function codexWatch(args: readonly string[]): Promise<void> {
   const id = flagOf(args, '--id')
   const name = codexNameOf(id)
   const inbox = join(INBOX, id)
-  forgetWhatIsOld()
+  forgetWhatIsOldIfItCan()
   let lastSeenOpen = Date.now() // the join saw it open
   const ended = await stayOnTheChannel(
     { id, kind: 'codex', name, cwd: flagOf(args, '--cwd'), state: 'waiting' },

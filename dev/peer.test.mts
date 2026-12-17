@@ -165,6 +165,53 @@ test('a watcher puts the session on the channel, hands on each message as one li
   assert.equal(channel.presence(CLAUDE), undefined)
 })
 
+test("a watcher exits with 3 when another process took the session's place, and leaves the presence to it", async (t) => {
+  const channel = aChannel(t)
+  const first = await aWatchedSession(channel)
+  const second = await aWatchedSession(channel)
+
+  assert.equal(await first.exited, 3)
+  assert.equal(channel.presence(CLAUDE)?.pid, second.child.pid)
+})
+
+test('a watcher whose presence file was removed writes it again, and one whose poll fails goes on and delivers later', async (t) => {
+  const channel = aChannel(t)
+  const watcher = await aWatchedSession(channel)
+  channel.writePresence(SENDER, 'claude', 'sender')
+
+  rmSync(channel.presencePath(CLAUDE))
+  await until('the presence was written again', () => channel.presence(CLAUDE)?.pid === watcher.child.pid)
+
+  // An inbox that cannot be read fails every poll. The watcher says so once and stays.
+  mkdirSync(join(channel.channel, 'inbox'), { recursive: true })
+  writeFileSync(join(channel.channel, 'inbox', CLAUDE), 'not a folder')
+  await until('the watcher said that a poll failed', () => watcher.err().includes('a poll of the channel failed'))
+  await sleep(1_500)
+  assert.equal(watcher.err().split('a poll of the channel failed').length - 1, 1)
+  assert.equal(watcher.child.exitCode, null)
+
+  rmSync(join(channel.channel, 'inbox', CLAUDE))
+  assert.equal(sendAs(channel, SENDER, CLAUDES_NAME, 'after the failure').ok, true)
+  await until('the watcher wrote the message', () => watcher.out().includes('after the failure'))
+})
+
+test('a message goes back to the inbox when nobody reads the watcher any more', async (t) => {
+  const channel = aChannel(t)
+  const watcher = await aWatchedSession(channel)
+  channel.writePresence(SENDER, 'claude', 'sender')
+
+  // The mod that read this watcher is gone: its end of the pipe is closed.
+  watcher.child.stdout?.destroy()
+  assert.equal(sendAs(channel, SENDER, CLAUDES_NAME, 'not lost').ok, true)
+
+  await watcher.exited
+  assert.equal(channel.waiting(CLAUDE).length, 1)
+  assert.deepEqual(channel.taken(CLAUDE), [])
+  // The watcher that is started next hands it on.
+  const next = await aWatchedSession(channel)
+  await until('the next watcher wrote the message', () => next.out().includes('not lost'))
+})
+
 test('only a session that is on the channel sends: one that is off it is told why and how it gets back on, and to ask nobody to send for it', async (t) => {
   const channel = aChannel(t)
   await aWatchedSession(channel)
@@ -256,6 +303,41 @@ async function aWaitingConversation(channel: ReturnType<typeof aChannel>): Promi
   await until('the wait command joined', () => channel.presence(AGY)?.pid === wait.child.pid)
   return wait
 }
+
+test('a wait command that a signal stopped has the agent start it again, one that was replaced or left asks for nothing', async (t) => {
+  const stopped = aChannel(t)
+  const first = await aWaitingConversation(stopped)
+  first.child.kill('SIGTERM')
+  assert.equal(await first.exited, 0)
+  assert.match(first.out(), /The wait command was stopped from outside before a message arrived/)
+  assert.match(first.out(), /Start the wait again now\. Start this as a background command .*agy-wait/)
+
+  const replaced = aChannel(t)
+  const second = await aWaitingConversation(replaced)
+  replaced.writePresence(AGY, 'agy', 'agy-3333') // another process holds the conversation's place now
+  assert.equal(await second.exited, 0)
+  assert.match(second.out(), /another wait command was started for this conversation \(agy-3333\) and keeps it on the peer channel\. Nothing to start again\./)
+  assert.ok(!second.out().includes('Start the wait again now'))
+
+  const left = aChannel(t)
+  const third = await aWaitingConversation(left)
+  assert.match(left.run(['agy-leave'], { env: { ANTIGRAVITY_CONVERSATION_ID: AGY } }).stdout, /agy-3333 left the peer channel/)
+  assert.equal(await third.exited, 0)
+  assert.equal(third.out().trim(), 'On the peer channel as agy-3333. Waiting for a message from a peer.')
+})
+
+test('a leave signals no process that only an old presence file names', async (t) => {
+  const channel = aChannel(t)
+  // A wait command that ended long ago left its presence behind, and its process id has gone to a process that has nothing to do with the channel.
+  const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+  t.after(() => bystander.kill('SIGKILL'))
+  const ended = new Promise<string>((resolve) => bystander.on('exit', (code, signal) => resolve(String(signal ?? code))))
+  channel.writePresence(AGY, 'agy', 'agy-3333', { pid: bystander.pid ?? 0, agoMs: 10 * 60_000 })
+
+  assert.match(channel.run(['agy-leave'], { env: { ANTIGRAVITY_CONVERSATION_ID: AGY } }).stdout, /agy-3333 left the peer channel/)
+  assert.equal(channel.presence(AGY), undefined)
+  assert.equal(await Promise.race([ended, sleep(700).then(() => 'still runs')]), 'still runs')
+})
 
 /** One JSON-RPC call on agy's MCP server, started for the call alone: the text of the tool's answer, and whether it is an error. */
 function mcpCall(channel: ReturnType<typeof aChannel>, name: string, args: Record<string, unknown>): { text: string; isError: boolean } {
