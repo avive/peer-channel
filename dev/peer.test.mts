@@ -404,6 +404,36 @@ test('a wait command that a signal stopped has the agent start it again, one tha
   assert.equal(third.out().trim(), 'On the peer channel as agy-3333. Waiting for a message from a peer.')
 })
 
+test('an agy tab keeps its name on the channel and its waiting messages when its conversation is cleared', async (t) => {
+  const channel = aChannel(t)
+  channel.writePresence(SENDER, 'claude', 'sender')
+  const AFTER_THE_CLEAR = '44444444-4444-4444-8444-444444444444'
+  /** agy's hook before the first model call of a turn that a typed input opened, in this process as the agy process: what it answers. */
+  const beforeAModelCall = (conversationId: string, lastUserInput: string): string =>
+    channel.run(['agy-before', '--agy', String(process.pid)], { stdin: JSON.stringify({ conversationId, cwd: '/work', invocationNum: 0, initialNumSteps: 1, lastUserInput }) }).stdout
+
+  assert.equal(beforeAModelCall(AGY, 'start').trim(), '{}')
+  assert.equal(channel.presence(AGY)?.name, 'agy-3333')
+  assert.equal(sendAs(channel, SENDER, 'agy-3333', 'sent before the clear').ok, true)
+
+  // The user clears the conversation: agy goes on in the same process under a new conversation id.
+  const answered = JSON.parse(beforeAModelCall(AFTER_THE_CLEAR, 'a new start')) as { injectSteps: { systemMessage: { systemMessage: string } }[] }
+  const told = answered.injectSteps[0]?.systemMessage.systemMessage ?? ''
+  assert.match(told, /retained the peer channel identity "agy-3333" after \/clear/)
+  assert.ok(told.includes('sent before the clear'))
+
+  // The new conversation holds the name, and the cleared one is off the channel for good.
+  assert.equal(channel.presence(AFTER_THE_CLEAR)?.name, 'agy-3333')
+  assert.equal(channel.presence(AGY), undefined)
+  assert.ok(existsSync(join(channel.channel, 'left', AGY)))
+  assert.deepEqual(channel.waiting(AGY), [])
+  assert.equal(channel.taken(AFTER_THE_CLEAR).length, 1)
+
+  // A peer that sends to the name reaches the new conversation.
+  assert.equal(sendAs(channel, SENDER, 'agy-3333', 'sent after the clear').ok, true)
+  assert.equal(channel.waiting(AFTER_THE_CLEAR).length, 1)
+})
+
 test('a leave signals no process that only an old presence file names', async (t) => {
   const channel = aChannel(t)
   // A wait command that ended long ago left its presence behind, and its process id has gone to a process that has nothing to do with the channel.

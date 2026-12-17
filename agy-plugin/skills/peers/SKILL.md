@@ -30,10 +30,20 @@ and do not start it again.
    `peer-channel_peers`. It answers with the wait command to start.
 2. Start that command as a background command: `run_command` with
    `WaitMsBeforeAsync` 500, `IsDaemon` true and no `NotificationTimeoutSeconds`.
-3. This conversation's name on the channel is `agy-` and the first four
-   characters of the conversation's id. The wait command prints it. Tell the
-   user the name.
+3. This conversation's name on the channel defaults to `agy-` and the first
+   four characters of the conversation's id, or the tab's retained peer name
+   after `/clear` in the same agy tab. Always use the name printed by the wait
+   command or the turn-start notice. Tell the user the name.
 4. End your turn. The command keeps running while you are idle.
+
+### Keeping your peer id across `/clear`
+
+Clearing the conversation (`/clear`) inside the same agy tab keeps the tab's
+peer id and membership automatically on the next turn: the hook retires the
+cleared conversation, moves any unread messages from its inbox into the new
+conversation, injects a turn-start notice with the retained name, and the Stop
+hook ensures `agy-wait` starts again under that same name. Running `agy-leave`
+first clears the tab's binding so a later `/clear` does not resurrect it.
 
 ## When a message arrives
 

@@ -44,6 +44,10 @@ const TURNS = join(ROOT, 'turns')
 const LEFT = join(ROOT, 'left')
 /** One file per agy conversation: the agy process that is its home, and the last input its user typed. */
 const HOMES = join(ROOT, 'homes')
+/** One file per live agy tab/process: the peer identity that survives /clear inside that tab. */
+const TABS = join(ROOT, 'tabs')
+/** One file per agy conversation that inherited a peer name from an earlier conversation in the same tab. */
+const NAMES = join(ROOT, 'names')
 /** A file the user makes to turn joining by itself off: a session then joins only when its user says so. */
 const MANUAL_JOIN = join(ROOT, 'manual-join')
 /** The script that starts this program under whichever runtime the machine has. */
@@ -525,6 +529,15 @@ function forgetWhatIsOld(): void {
     const itsProcessRuns = isRecord(home) && typeof home.pid === 'number' && home.pid > 0 && processIsAlive(home.pid)
     if (isAnOldFile(path) && !itsProcessRuns) rmSync(path, { force: true })
   }
+  for (const path of pathsIn(TABS)) {
+    const tab = readJson(path)
+    const runs = isTabIdentity(tab) && processIsAlive(tab.pid) && startOf(tab.pid) === tab.startedAt
+    if (!runs) rmSync(path, { force: true })
+  }
+  for (const path of pathsIn(NAMES)) {
+    const convId = basename(path, '.txt')
+    if (isAnOldFile(path) && !existsSync(presencePath(convId))) rmSync(path, { force: true })
+  }
   for (const inbox of pathsIn(INBOX)) {
     for (const path of [...pathsIn(join(inbox, 'claimed')), ...pathsIn(inbox)]) if (isAnOldFile(path)) rmSync(path, { force: true })
     // The inbox of a session with no presence file goes once it is empty. A folder that holds a file refuses, and stays.
@@ -548,6 +561,177 @@ function claudeNameOf(claudePid: number, id: string, cwd: string): string {
 }
 
 const agyNameOf = (conversationId: string): string => `agy-${conversationId.slice(0, 4)}`
+
+interface TabIdentity {
+  pid: number
+  startedAt: string
+  name: string
+  conversationId: string
+  updatedAt: number
+}
+
+const VALID_AGY_NAME = /^agy-[A-Za-z0-9_-]{1,32}$/
+
+function isTabIdentity(value: unknown): value is TabIdentity {
+  return (
+    isRecord(value) &&
+    typeof value.pid === 'number' &&
+    value.pid > 0 &&
+    typeof value.startedAt === 'string' &&
+    value.startedAt !== '' &&
+    typeof value.name === 'string' &&
+    VALID_AGY_NAME.test(value.name) &&
+    typeof value.conversationId === 'string' &&
+    value.conversationId !== '' &&
+    typeof value.updatedAt === 'number'
+  )
+}
+
+const tabPath = (agyPid: number): string => join(TABS, `${agyPid}.json`)
+const nameOverridePath = (conversationId: string): string => join(NAMES, `${conversationId}.txt`)
+
+/** The peer name for an agy conversation: its inherited name if it kept one across /clear, else its own default name. */
+function agyResolvedNameOf(conversationId: string): string {
+  try {
+    const overridden = readFileSync(nameOverridePath(conversationId), 'utf8').trim()
+    if (VALID_AGY_NAME.test(overridden)) return overridden
+  } catch {
+    // no override file
+  }
+  const existing = readPresence(conversationId)
+  if (existing !== undefined && existing.kind === 'agy' && VALID_AGY_NAME.test(existing.name)) return existing.name
+  return agyNameOf(conversationId)
+}
+
+function writeAgyName(conversationId: string, name: string): void {
+  mkdirSync(NAMES, { recursive: true })
+  writeWhole(nameOverridePath(conversationId), `${name}\n`)
+}
+
+function removeAgyName(conversationId: string): void {
+  rmSync(nameOverridePath(conversationId), { force: true })
+}
+
+function readTab(agyPid: number, expectedStartedAt: string): TabIdentity | undefined {
+  const found = readJson(tabPath(agyPid))
+  return isTabIdentity(found) && found.pid === agyPid && found.startedAt === expectedStartedAt ? found : undefined
+}
+
+function writeTab(tab: TabIdentity): void {
+  mkdirSync(TABS, { recursive: true })
+  writeWhole(tabPath(tab.pid), JSON.stringify(tab))
+}
+
+function removeTabsForConversation(conversationId: string): void {
+  if (!existsSync(TABS)) return
+  for (const file of readdirSync(TABS)) {
+    if (!file.endsWith('.json')) continue
+    const path = join(TABS, file)
+    const found = readJson(path)
+    if (isTabIdentity(found) && found.conversationId === conversationId) rmSync(path, { force: true })
+  }
+}
+
+function removeTabForProcessIfOther(agyPid: number, startedAt: string, currentId: string): void {
+  const tab = readTab(agyPid, startedAt)
+  if (tab !== undefined && tab.conversationId !== currentId) rmSync(tabPath(agyPid), { force: true })
+}
+
+/**
+ * Finds the previous active peer identity in this exact agy process (`pid` + `startedAt`) so `/clear`
+ * keeps the tab's peer name and inbox. Checks `tabs/<pid>.json` first, and falls back to `homes/`
+ * for tabs that were already open before `tabs/` existed. Refuses to inherit if the previous
+ * conversation explicitly left or if another live peer already holds the name.
+ */
+function findTabIdentityToInherit(
+  agyPid: number,
+  startedAt: string,
+  newId: string,
+  now: number,
+): { oldId: string; name: string } | undefined {
+  const isTakenByAnotherLivePeer = (oldId: string, name: string): boolean =>
+    livePeers(now).some((peer) => peer.id !== oldId && peer.id !== newId && peer.name === name)
+
+  const tab = readTab(agyPid, startedAt)
+  if (tab !== undefined && tab.conversationId !== newId && !existsSync(join(LEFT, tab.conversationId))) {
+    if (!isTakenByAnotherLivePeer(tab.conversationId, tab.name)) {
+      return { oldId: tab.conversationId, name: tab.name }
+    }
+    return undefined
+  }
+
+  if (!existsSync(HOMES)) return undefined
+  let best: { oldId: string; name: string; updatedAt: number } | undefined
+  for (const file of readdirSync(HOMES)) {
+    if (!file.endsWith('.json')) continue
+    const oldId = basename(file, '.json')
+    if (oldId === newId || existsSync(join(LEFT, oldId))) continue
+    const home = readHome(oldId)
+    if (home === undefined || home.pid !== agyPid || home.startedAt !== startedAt) continue
+    const presence = readPresence(oldId)
+    if (presence === undefined || presence.kind !== 'agy' || !VALID_AGY_NAME.test(presence.name)) continue
+    if (best === undefined || presence.updatedAt > best.updatedAt) {
+      best = { oldId, name: presence.name, updatedAt: presence.updatedAt }
+    }
+  }
+  if (best !== undefined && !isTakenByAnotherLivePeer(best.oldId, best.name)) {
+    return { oldId: best.oldId, name: best.name }
+  }
+  return undefined
+}
+
+/** Moves unread messages from a cleared conversation's inbox into the new conversation's inbox. */
+function migrateInbox(oldId: string, newId: string): void {
+  const oldInbox = join(INBOX, oldId)
+  if (!existsSync(oldInbox)) return
+  const files = readdirSync(oldInbox).filter((entry) => entry.endsWith('.json')).sort()
+  if (files.length === 0) return
+  const newInbox = join(INBOX, newId)
+  mkdirSync(newInbox, { recursive: true })
+  for (const file of files) {
+    try {
+      renameSync(join(oldInbox, file), join(newInbox, file))
+    } catch {
+      // raced with claim or already moved
+    }
+  }
+}
+
+/** Hands off a tab's peer identity from a cleared conversation to the new conversation in the same agy process. */
+function inheritTabIdentity(
+  oldId: string,
+  newId: string,
+  name: string,
+  agyPid: number,
+  startedAt: string,
+  cwd: string,
+  now: number,
+): void {
+  writeAgyName(newId, name)
+  removeAgyName(oldId)
+
+  // Retire the cleared conversation so its old wait exits cleanly and never collides on `name`.
+  mkdirSync(LEFT, { recursive: true })
+  writeFileSync(join(LEFT, oldId), '')
+  const oldHome = readHome(oldId)
+  if (oldHome !== undefined) {
+    writeHome(oldId, { pid: 0, startedAt: '', inputDigest: oldHome.inputDigest })
+  }
+  const oldPresence = readPresence(oldId)
+  if (oldPresence !== undefined && oldPresence.state === 'waiting' && oldPresence.pid !== process.pid) {
+    try {
+      process.kill(oldPresence.pid, 'SIGTERM')
+    } catch {
+      // ended already, or not this shell's to signal
+    }
+  }
+  rmSync(presencePath(oldId), { force: true })
+  rmSync(turnMarker(oldId), { force: true })
+
+  migrateInbox(oldId, newId)
+  writePresence({ v: WIRE_VERSION, id: newId, kind: 'agy', name, cwd, pid: process.pid, state: 'working', updatedAt: now })
+  writeTab({ pid: agyPid, startedAt, name, conversationId: newId, updatedAt: now })
+}
 
 const turnMarker = (conversationId: string): string => join(TURNS, conversationId)
 
@@ -927,7 +1111,7 @@ async function agyWait(): Promise<void> {
     process.exitCode = 1
     return
   }
-  const name = agyNameOf(id)
+  const name = agyResolvedNameOf(id)
   // agy starts this command as a child of the agy process that runs the conversation.
   if (!isTheHome(id, process.ppid)) {
     console.log(
@@ -935,6 +1119,10 @@ async function agyWait(): Promise<void> {
     )
     process.exitCode = 1
     return
+  }
+  const homeStartedAt = startOf(process.ppid)
+  if (homeStartedAt !== undefined) {
+    writeTab({ pid: process.ppid, startedAt: homeStartedAt, name, conversationId: id, updatedAt: Date.now() })
   }
   const running = readPresence(id)
   if (running !== undefined && running.state === 'waiting' && running.pid !== process.pid && processIsAlive(running.pid) && isFresh(running, Date.now())) {
@@ -998,8 +1186,11 @@ function agyLeave(): void {
     process.exitCode = 1
     return
   }
+  const name = agyResolvedNameOf(id)
+  removeTabsForConversation(id)
+  removeAgyName(id)
   rmSync(turnMarker(id), { force: true })
-  leave(id, agyNameOf(id))
+  leave(id, name)
 }
 
 /**
@@ -1015,19 +1206,55 @@ async function agyBefore(args: readonly string[]): Promise<void> {
   try {
     const payload = JSON.parse(await textOfStdin()) as unknown
     const id = isRecord(payload) && typeof payload.conversationId === 'string' ? payload.conversationId : undefined
-    if (isRecord(payload) && id !== undefined && makeItsHomeHere(id, Number(flagOf(args, '--agy')), payload)) {
-      const joinsByItself = !existsSync(MANUAL_JOIN) && !existsSync(join(LEFT, id))
-      if (readPresence(id) === undefined && joinsByItself) {
+    const agyPid = Number(flagOf(args, '--agy'))
+    if (isRecord(payload) && id !== undefined && makeItsHomeHere(id, agyPid, payload)) {
+      const now = Date.now()
+      const startedAt = startOf(agyPid)
+      const opensFresh = payload.invocationNum === 0 && payload.initialNumSteps === 1
+      const hasLeft = existsSync(join(LEFT, id))
+      const joinsByItself = !existsSync(MANUAL_JOIN) && !hasLeft
+      const hadPresenceBefore = readPresence(id) !== undefined
+      let inherited = false
+
+      if (!hadPresenceBefore && !hasLeft) {
         // The hook runs in the plugin's folder: the conversation's own folder is in the hook's input.
         const cwd = typeof payload.cwd === 'string' ? payload.cwd : process.cwd()
-        writePresence({ v: WIRE_VERSION, id, kind: 'agy', name: agyNameOf(id), cwd, pid: process.pid, state: 'working', updatedAt: Date.now() })
+        const prev = opensFresh && startedAt !== undefined ? findTabIdentityToInherit(agyPid, startedAt, id, now) : undefined
+        if (prev !== undefined && startedAt !== undefined) {
+          inheritTabIdentity(prev.oldId, id, prev.name, agyPid, startedAt, cwd, now)
+          inherited = true
+        } else if (joinsByItself) {
+          const name = agyResolvedNameOf(id)
+          writePresence({ v: WIRE_VERSION, id, kind: 'agy', name, cwd, pid: process.pid, state: 'working', updatedAt: now })
+          if (startedAt !== undefined) writeTab({ pid: agyPid, startedAt, name, conversationId: id, updatedAt: now })
+        }
+      } else if (hasLeft && !opensFresh && startedAt !== undefined) {
+        // Switched into an older conversation that explicitly left: clear any stale binding from another conversation in this tab.
+        removeTabForProcessIfOther(agyPid, startedAt, id)
       }
+
       const presence = readPresence(id)
       if (presence !== undefined && presence.kind === 'agy') {
+        if (startedAt !== undefined) {
+          writeTab({ pid: agyPid, startedAt, name: presence.name, conversationId: id, updatedAt: now })
+        }
         mkdirSync(TURNS, { recursive: true })
         writeFileSync(turnMarker(id), '')
-        const printed = claim(id).map(({ message, file }) => printedFor('agy', message, file, howAgyAnswers(presence.name, message.from.name)))
-        if (printed.length > 0) answer = JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: printed.join('\n\n') } }] })
+        const notices: string[] = []
+        if (inherited) {
+          notices.push(
+            `This conversation retained the peer channel identity "${presence.name}" after /clear (any messages queued during the clear follow below). Use from="${presence.name}" with ${AGYS_NAME_FOR_THE_SERVER}; when this turn ends, start the wait command so peers can keep reaching "${presence.name}" while idle.`,
+          )
+        } else if (hadPresenceBefore && opensFresh) {
+          const waitRunning = presence.state === 'waiting' && processIsAlive(presence.pid) && isFresh(presence, now)
+          notices.push(
+            `This conversation is still on the peer channel as "${presence.name}"${waitRunning ? ' (wait command already running)' : ''}. Use from="${presence.name}" with ${AGYS_NAME_FOR_THE_SERVER}.`,
+          )
+        }
+        for (const { message, file } of claim(id)) {
+          notices.push(printedFor('agy', message, file, howAgyAnswers(presence.name, message.from.name)))
+        }
+        if (notices.length > 0) answer = JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: notices.join('\n\n') } }] })
       }
     }
   } catch (error) {

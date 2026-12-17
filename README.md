@@ -303,10 +303,18 @@ The channel is the folder `~/.peer-channel`. Nothing else holds its state.
 - `turns/` holds one file per agy conversation that is inside a turn, `homes/`
   one per agy conversation with the agy process that is its home, and `left/`
   one per agy conversation or Codex session that left the channel.
+- `tabs/` holds one file per agy process with the name its tab holds on the
+  channel, and `names/` one per agy conversation that took its name over from
+  the conversation before it in the same tab.
 
 A session's name is what the other sessions address. A Claude Code session
 keeps the name Claude Code gave it. An agy conversation is `agy-` and the first
 four characters of its id. A Codex session is `codex-` and the last four.
+
+A `/clear` in an agy tab starts a new conversation under a new id. The tab
+keeps its name: at its next prompt the new conversation takes the name over,
+with the messages that waited for the old one, and is told so. A conversation
+that left the channel hands nothing on.
 
 ### One program holds every rule
 
