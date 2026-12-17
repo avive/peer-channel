@@ -5,7 +5,7 @@
  * A session is on the channel while its presence file is fresh, and a message is one JSON file put
  * in the recipient's inbox folder. Every harness runs this one program:
  *
- * - Claude Code's peer-channel mod spawns `watch` for the session's life and calls `send` and `list`.
+ * - Claude Code's peer-channel mod spawns `watch` for the session's life and calls `send`, `list` and `status`.
  * - An agy conversation keeps `agy-wait` running as a background command, which prints a waiting
  *   message and exits, so agy's harness wakes the agent. Its hook before every model call runs
  *   `agy-before`, which puts the conversation on the channel at its first model call and hands a
@@ -16,7 +16,8 @@
  * - A Codex session is put on the channel by `codex-hook`, Codex's SessionStart hook, or by
  *   `codex-join`, a shell command of the agent's. Either starts `codex-watch` as a process of its
  *   own. That watcher hands each arriving message to `codex queue`, which starts a turn in the
- *   session once it is idle. The session sends with `codex-send` and lists with `codex-list`.
+ *   session once it is idle. The session sends with `codex-send` and lists with `codex-list`, and
+ *   either puts a session whose watcher ended back on the channel.
  *
  * It is started through `peer.sh`, which runs it with bun or with a Node that runs TypeScript files
  * itself, so it uses Node's own modules alone and no syntax a runtime must compile.
@@ -69,6 +70,8 @@ const WINDOW_MS = 10 * 60_000
 /** How often a Codex session's watcher asks whether Codex still has the session open: the check starts a program. */
 const CODEX_IS_CHECKED_EVERY_MS = 30_000
 const CODEX_QUEUE_TIMEOUT_MS = 30_000
+/** How many of the newest taken messages are read to find when a recipient last took one of a sender's. */
+const TAKEN_FILES_READ = 40
 
 type Kind = 'claude' | 'agy' | 'codex'
 /**
@@ -106,7 +109,21 @@ interface Message {
   sentAt: number
 }
 
-type Sent = { ok: true; to: { name: string; kind: Kind; state: 'waiting' | 'working' } } | { ok: false; reason: string }
+/** What one sender's messages to one recipient stand at: how many wait untaken and since when, and when the recipient last took one. */
+interface Carried {
+  waiting: number
+  oldestWaitingSentAt?: number
+  lastTakenAt?: number
+}
+
+/**
+ * What came of a send. A message that was sent is queued: it is a file in the recipient's inbox,
+ * which the recipient's own reader takes. `earlier` tells the sender what its messages before this
+ * one stand at there. `sender-off` marks the one refusal a sender mends by joining again.
+ */
+type Sent =
+  | { ok: true; id: string; status: 'queued'; to: { name: string; kind: Kind; state: 'waiting' | 'working' }; earlier: Carried }
+  | { ok: false; reason: string; code?: 'sender-off' }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null
 
@@ -201,8 +218,12 @@ function isLive(presence: Presence, now: number): boolean {
   return isFresh(presence, now) || (presence.kind === 'agy' && agyIsInATurn(presence.id, now))
 }
 
-/** A live session's state as a sender is told it: an agy conversation that reads only through its turn is working. */
-const stateOfLive = (presence: Presence): 'waiting' | 'working' => (presence.state === 'waiting' ? 'waiting' : 'working')
+/**
+ * A live session's state as a sender is told it. `waiting`: a watcher or a wait command takes a
+ * message at once. `working`: an agy conversation reads it inside its turn, which is also the case
+ * of one whose wait command ended and whose presence only its turn keeps live.
+ */
+const stateOfLive = (presence: Presence, now: number): 'waiting' | 'working' => (presence.state === 'waiting' && isFresh(presence, now) ? 'waiting' : 'working')
 
 /** Every session that has a presence file, on the channel now or not. */
 function everyPeer(): Presence[] {
@@ -225,6 +246,35 @@ function processIsAlive(pid: number): boolean {
     return isRecord(error) && error.code === 'EPERM'
   }
 }
+
+/**
+ * Whether a session is on the channel as a sender: a member that reads what comes back. A Claude
+ * Code session and a Codex session are on it while their watcher runs and keeps the presence
+ * fresh. An agy conversation is on it while it is live, since inside a turn its hook reads for it.
+ * A presence file alone, left by a watcher that ended, sends nothing.
+ */
+function isOnAsASender(presence: Presence, now: number): boolean {
+  if (presence.kind === 'agy') return isLive(presence, now)
+  return presence.state === 'waiting' && isFresh(presence, now) && processIsAlive(presence.pid)
+}
+
+/** Why a session is not on the channel as a sender: one sentence a model reads, with no full stop. */
+function whyItIsOff(presence: Presence | undefined, now: number): string {
+  if (presence === undefined) return 'It has no presence there: the process that kept it on the channel ended, or it never joined'
+  if (presence.state === 'away') return 'Its last turn ended with no wait command running'
+  const seconds = Math.round((now - presence.updatedAt) / 1000)
+  const keeper = presence.kind === 'agy' ? 'wait command' : 'watcher'
+  if (presence.state === 'waiting' && !processIsAlive(presence.pid)) return `Its ${keeper} (process ${presence.pid}) is gone, and its presence was last written ${seconds} seconds ago`
+  return `Nothing has kept its presence fresh for ${seconds} seconds`
+}
+
+/** How a session of each kind gets back on the channel by itself. No session can send for another. */
+const howItJoinsAgain = (kind: Kind): string =>
+  kind === 'claude'
+    ? "Run /reload-plugins in this session, or start it again: its peer-channel mod then starts the watcher that keeps it on the channel."
+    : kind === 'agy'
+      ? `Start this conversation's wait command again. ${HOW_TO_WAIT}`
+      : `Join again with: sh "${LAUNCHER}" codex-join`
 
 const namesOf = (peers: readonly Presence[]): string => peers.map((peer) => peer.name).join(', ')
 
@@ -267,12 +317,18 @@ function recipientOf(to: string, others: readonly Presence[], away: readonly Pre
     : `Nobody named ${to} is on the peer channel. On it now: ${namesOf(others)}.`
 }
 
-/** How many messages `fromId` has put in this inbox since `since`, read or not. */
+/** The message files in a folder, by name, which is by the time sent. */
+const messageFilesIn = (folder: string): string[] => (existsSync(folder) ? readdirSync(folder).filter((entry) => entry.endsWith('.json')).sort() : [])
+
+/** When a message was sent, as its file's name states it, or nothing for a file named another way. */
+const sentAtByName = (name: string): number | undefined => (/^\d{15}-/.test(name) ? Number(name.slice(0, 15)) : undefined)
+
+/** How many messages `fromId` has put in this inbox since `since`, read or not. A file whose name states an earlier time is not opened. */
 function sentSince(inbox: string, fromId: string, since: number): number {
   let count = 0
   for (const folder of [inbox, join(inbox, 'claimed')]) {
-    if (!existsSync(folder)) continue
-    for (const name of readdirSync(folder).filter((entry) => entry.endsWith('.json'))) {
+    for (const name of messageFilesIn(folder)) {
+      if ((sentAtByName(name) ?? since) < since) continue
       const message = readJson(join(folder, name))
       if (isMessage(message) && message.from.id === fromId && message.sentAt >= since) count += 1
     }
@@ -280,14 +336,49 @@ function sentSince(inbox: string, fromId: string, since: number): number {
   return count
 }
 
-function send(fromId: string, to: string, text: string): Sent {
+/**
+ * What `fromId`'s messages in this inbox stand at. A message waits while its file is in the inbox,
+ * and is taken once the recipient's reader moved it into `claimed/`: the time of that move is the
+ * file's change time. Only the newest taken files are opened, since the folder keeps a week of them.
+ */
+function carriedIn(inbox: string, fromId: string): Carried {
+  const carried: Carried = { waiting: 0 }
+  for (const name of messageFilesIn(inbox)) {
+    const message = readJson(join(inbox, name))
+    if (!isMessage(message) || message.from.id !== fromId) continue
+    carried.waiting += 1
+    carried.oldestWaitingSentAt ??= message.sentAt
+  }
+  const taken = join(inbox, 'claimed')
+  for (const name of messageFilesIn(taken).reverse().slice(0, TAKEN_FILES_READ)) {
+    const message = readJson(join(taken, name))
+    if (!isMessage(message) || message.from.id !== fromId) continue
+    const takenAt = statSync(join(taken, name), { throwIfNoEntry: false })?.ctimeMs
+    if (takenAt !== undefined) carried.lastTakenAt = Math.round(takenAt)
+    break
+  }
+  return carried
+}
+
+/**
+ * Puts a message from `fromId` in a recipient's inbox. Only a session that is on the channel sends:
+ * a sender that is off it is told why, and how it joins again by itself. `kindOfSender` words that
+ * for a sender with no presence file, whose kind nothing else tells.
+ */
+function send(fromId: string, to: string, text: string, kindOfSender: Kind): Sent {
+  const now = Date.now()
   const from = readPresence(fromId)
-  if (from === undefined) return { ok: false, reason: 'The sender is not on the peer channel.' }
+  if (from === undefined || !isOnAsASender(from, now)) {
+    return {
+      ok: false,
+      code: 'sender-off',
+      reason: `Nothing was sent: ${from?.name ?? 'this session'} is not on the peer channel. ${whyItIsOff(from, now)}. No message reaches it either. ${howItJoinsAgain(from?.kind ?? kindOfSender)} No other session can send for it, so do not ask a peer to pass the message on.`,
+    }
+  }
   if (text.trim() === '') return { ok: false, reason: 'The message is empty.' }
   if (text.length > MAX_TEXT_CHARS) {
     return { ok: false, reason: `The message is ${text.length} characters, over the ${MAX_TEXT_CHARS} a peer message may hold. Put the text in a file and send its path.` }
   }
-  const now = Date.now()
   const others = everyPeer().filter((peer) => peer.id !== fromId)
   const recipient = recipientOf(
     to,
@@ -311,10 +402,39 @@ function send(fromId: string, to: string, text: string): Sent {
       reason: `${from.name} has sent ${recipient.name} ${MESSAGES_PER_WINDOW} messages in the last ten minutes, the most the peer channel carries. Stop here and tell the user where the exchange stands.`,
     }
   }
+  // What the sender's earlier messages stand at, read before this one joins them.
+  const earlier = carriedIn(inbox, fromId)
   mkdirSync(inbox, { recursive: true })
   // The name sorts by the time sent, so an inbox is read in the order its messages came.
   writeWhole(join(inbox, `${String(now).padStart(15, '0')}-${message.id}.json`), JSON.stringify(message))
-  return { ok: true, to: { name: recipient.name, kind: recipient.kind, state: stateOfLive(recipient) } }
+  return { ok: true, id: message.id, status: 'queued', to: { name: recipient.name, kind: recipient.kind, state: stateOfLive(recipient, now) }, earlier }
+}
+
+/** A time span in words: seconds under two minutes, then minutes. */
+const spanInWords = (ms: number): string => (ms < 120_000 ? `${Math.max(1, Math.round(ms / 1000))} seconds` : `${Math.round(ms / 60_000)} minutes`)
+
+/** What a sender's messages to one recipient stand at, in words, or nothing when it has sent it none that is known. */
+function carriedInWords(carried: Carried, now: number): string | undefined {
+  if (carried.waiting > 0) {
+    const isOne = carried.waiting === 1
+    const since = carried.oldestWaitingSentAt === undefined ? '' : `, ${isOne ? '' : 'the oldest '}sent ${spanInWords(now - carried.oldestWaitingSentAt)} ago`
+    return `${carried.waiting} of your messages ${isOne ? 'is' : 'are'} not taken yet${since}`
+  }
+  if (carried.lastTakenAt !== undefined) return `your messages are all taken, the last ${spanInWords(now - carried.lastTakenAt)} ago`
+  return undefined
+}
+
+/** How a recipient comes to read a message that was just put in its inbox. */
+function howItIsRead(to: { kind: Kind; state: 'waiting' | 'working' }): string {
+  if (to.kind === 'codex') return 'its watcher hands it to Codex within a second or two, and Codex starts a turn with it once the session is idle'
+  if (to.kind === 'claude') return 'its watcher takes it within a second or two, and the session reads it with its next model request, or starts a turn for it when idle'
+  return to.state === 'waiting' ? 'its wait command takes it within a second or two and wakes the agent' : 'it is working, and reads it before its next model call'
+}
+
+/** What a sender is told after a send that was queued: where the message is, how it is read, and what its earlier ones stand at. */
+function queuedInWords(sent: Extract<Sent, { ok: true }>): string {
+  const earlier = sent.earlier.waiting > 0 ? ` Before it, ${carriedInWords(sent.earlier, Date.now())}.` : ''
+  return `Queued in ${sent.to.name}'s inbox: ${howItIsRead(sent.to)}.${earlier} ${NOBODY_WAITS}`
 }
 
 interface Claimed {
@@ -994,12 +1114,39 @@ async function codexWatch(args: readonly string[]): Promise<void> {
   if (ended !== 'replaced') removeOwnPresence(id)
 }
 
-/** For a Codex session: sends the text on standard input to a peer, as this session. */
+/**
+ * Makes sure a Codex session is on the channel before a command of its own uses it, and puts one
+ * whose watcher ended back on. A watcher is a process of its own that nothing starts again, so
+ * without this a session whose watcher was stopped would stay off the channel with nobody told.
+ * Answers the session's name and what to tell it, or the reason it is not on.
+ *
+ * It never overrides the user: a session that left stays off, and so does any session where
+ * joining by itself is off, or where Codex's hook would not join it either.
+ */
+function codexBackOn(id: string): { name: string; said: string } | { refusal: string } {
+  const now = Date.now()
+  const name = codexNameOf(id)
+  const presence = readPresence(id)
+  if (presence !== undefined && isOnAsASender(presence, now)) return { name, said: '' }
+  const howToJoin = `sh "${LAUNCHER}" codex-join`
+  if (existsSync(join(LEFT, id))) return { refusal: `This session left the peer channel. Join again first: ${howToJoin}` }
+  // What keeps Codex's hook from joining a session keeps this from joining it too, whether or not a watcher that was killed left a presence file behind.
+  if (existsSync(MANUAL_JOIN) || !codexsServerRunsIt(id)) return { refusal: `This session is not on the peer channel. Join first: ${howToJoin}` }
+  const why = whyItIsOff(presence, now)
+  const joined = joinCodex(id, presence?.cwd ?? process.cwd())
+  if ('refusal' in joined) {
+    return { refusal: `This session is off the peer channel. ${why}. It could not be put back on: ${joined.refusal} No other session can send for it, so do not ask a peer to pass a message on. Once that is mended, join again with: ${howToJoin}` }
+  }
+  return { name: joined.name, said: `This session was off the peer channel. ${why}. Its watcher was started again, and it is back on as ${joined.name}: messages that waited for it arrive now.` }
+}
+
+/** For a Codex session: sends the text on standard input to a peer, as this session. A session whose watcher ended is put back on the channel first. */
 async function codexSend(args: readonly string[]): Promise<void> {
   const id = ownCodexSession()
   if (id === undefined) return
-  if (readPresence(id) === undefined) {
-    console.log(`This session is not on the peer channel. Join first: sh "${LAUNCHER}" codex-join`)
+  const back = codexBackOn(id)
+  if ('refusal' in back) {
+    console.log(back.refusal)
     process.exitCode = 1
     return
   }
@@ -1008,16 +1155,60 @@ async function codexSend(args: readonly string[]): Promise<void> {
     process.exitCode = 1
     return
   }
-  const sent = send(id, flagOf(args, '--to'), await textOfStdin())
-  console.log(sent.ok ? `Delivered to ${sent.to.name}. ${NOBODY_WAITS}` : sent.reason)
+  const sent = send(id, flagOf(args, '--to'), await textOfStdin(), 'codex')
+  console.log([back.said, sent.ok ? queuedInWords(sent) : sent.reason].filter((line) => line !== '').join('\n'))
   if (!sent.ok) process.exitCode = 1
 }
 
-function listText(exceptId: string | undefined): string {
-  const peers = livePeers(Date.now()).filter((peer) => peer.id !== exceptId)
+/** For a Codex session: lists who is on the channel, and what this session's messages to each stand at. A session whose watcher ended is put back on first. */
+function codexList(): void {
+  const id = ownCodexSession()
+  if (id === undefined) return
+  const back = codexBackOn(id)
+  console.log(['refusal' in back ? back.refusal : back.said, listText(id)].filter((line) => line !== '').join('\n'))
+}
+
+/** Whether a session is on the channel, as its own side asks: with the reason when it is not. */
+interface Standing {
+  id: string
+  isOn: boolean
+  name?: string
+  cause?: string
+}
+
+function standingOf(id: string, now: number): Standing {
+  const presence = readPresence(id)
+  if (presence === undefined) return { id, isOn: false, cause: whyItIsOff(undefined, now) }
+  return isOnAsASender(presence, now) ? { id, isOn: true, name: presence.name } : { id, isOn: false, name: presence.name, cause: whyItIsOff(presence, now) }
+}
+
+/** For Claude Code's mod: whether the session is on the channel, waiting up to `--wait-ms` for a watcher that was just started to put it there. */
+async function status(args: readonly string[]): Promise<void> {
+  const id = flagOf(args, '--id')
+  const until = Date.now() + (args.includes('--wait-ms') ? Number(flagOf(args, '--wait-ms')) : 0)
+  let standing = standingOf(id, Date.now())
+  while (!standing.isOn && Date.now() < until) {
+    await sleep(100)
+    standing = standingOf(id, Date.now())
+  }
+  console.log(JSON.stringify(standing))
+}
+
+/**
+ * The sessions on the channel as one line each, for a model to read. With the asker's id, each line
+ * also says what the asker's messages to that session stand at: how many it has not taken, or when
+ * it took the last.
+ */
+function listText(askerId: string | undefined): string {
+  const now = Date.now()
+  const peers = livePeers(now).filter((peer) => peer.id !== askerId)
   if (peers.length === 0) return 'No other session is on the peer channel now.'
   return peers
-    .map((peer) => `${peer.name}  (${KINDS[peer.kind].noun}, ${peer.state === 'waiting' ? 'reachable now' : 'working, reads its messages as it works'}, in ${peer.cwd})`)
+    .map((peer) => {
+      const state = stateOfLive(peer, now) === 'waiting' ? 'reachable now' : 'working, reads its messages as it works'
+      const carried = askerId === undefined ? undefined : carriedInWords(carriedIn(join(INBOX, peer.id), askerId), now)
+      return `${peer.name}  (${KINDS[peer.kind].noun}, ${state}, in ${peer.cwd}${carried === undefined ? '' : `; ${carried}`})`
+    })
     .join('\n')
 }
 
@@ -1040,13 +1231,18 @@ const MCP_TOOLS = [
   },
   {
     name: 'list',
-    description: 'Lists the sessions on the peer channel of this machine: Claude Code sessions, Codex sessions and other agy conversations, each with the name to send to.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    description:
+      'Lists the sessions on the peer channel of this machine: Claude Code sessions, Codex sessions and other agy conversations, each with the name to send to. Given this conversation\'s own name as `from`, it also says whether this conversation is on the channel, and for each session whether it has taken the messages this conversation sent it.',
+    inputSchema: {
+      type: 'object',
+      properties: { from: { type: 'string', description: "Optional. This conversation's own name on the channel, as the wait command printed it (agy-xxxx)." } },
+      additionalProperties: false,
+    },
   },
   {
     name: 'send',
     description:
-      'Sends a plain-text message to a Claude Code session, a Codex session or another agy conversation on the peer channel. The recipient reads it as a message from a peer agent, never as the user. A send is fire and forget: it returns once the message is in the recipient\'s inbox, and nothing waits for an answer. Join the channel first.',
+      'Sends a plain-text message to a Claude Code session, a Codex session or another agy conversation on the peer channel. The recipient reads it as a message from a peer agent, never as the user. A send is fire and forget: it returns once the message is queued in the recipient\'s inbox, says how the recipient comes to read it and whether earlier messages still wait there, and nothing waits for an answer. Join the channel first.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1067,15 +1263,38 @@ function mcpToolResult(name: unknown, args: unknown): { text: string; isError: b
       isError: false,
     }
   }
-  if (name === 'list') return { text: listText(undefined), isError: false }
+  if (name === 'list') {
+    const own = isRecord(args) && typeof args.from === 'string' ? args.from : undefined
+    if (own === undefined) return { text: listText(undefined), isError: false }
+    const now = Date.now()
+    const named = everyPeer().filter((peer) => peer.kind === 'agy' && peer.name === own)
+    const asker = named.find((peer) => isLive(peer, now)) ?? named[0]
+    if (asker === undefined) return { text: `No agy conversation named ${own} has joined the peer channel. Call the join tool to join.\n${listText(undefined)}`, isError: false }
+    const waits = asker.state === 'waiting' && isFresh(asker, now) && processIsAlive(asker.pid)
+    const standing = waits
+      ? `${own} is on the peer channel, and its wait command is running.`
+      : isLive(asker, now)
+        ? `${own} is on the peer channel while this turn runs. Its wait command is not running, so no peer reaches it once it is idle. ${howItJoinsAgain('agy')}`
+        : `${own} is not on the peer channel now. ${whyItIsOff(asker, now)}. ${howItJoinsAgain('agy')}`
+    return { text: `${standing}\n${listText(asker.id)}`, isError: false }
+  }
   if (name === 'send' && isRecord(args) && typeof args.from === 'string' && typeof args.to === 'string' && typeof args.text === 'string') {
     const own = args.from
-    const sender = livePeers(Date.now()).find((peer) => peer.kind === 'agy' && peer.name === own)
+    const now = Date.now()
+    const named = everyPeer().filter((peer) => peer.kind === 'agy' && peer.name === own)
+    const sender = named.find((peer) => isLive(peer, now))
     if (sender === undefined) {
-      return { text: `No agy conversation named ${own} is on the peer channel. Call the join tool first; the wait command prints this conversation's name.`, isError: true }
+      const off = named[0]
+      return {
+        text:
+          off === undefined
+            ? `No agy conversation named ${own} is on the peer channel. Call the join tool first; the wait command prints this conversation's name.`
+            : `Nothing was sent: ${own} is not on the peer channel now. ${whyItIsOff(off, now)}. ${howItJoinsAgain('agy')} Then send again. No other session can send for it, so do not ask a peer to pass the message on.`,
+        isError: true,
+      }
     }
-    const sent = send(sender.id, args.to, args.text)
-    return sent.ok ? { text: `Delivered to ${sent.to.name}. ${NOBODY_WAITS}`, isError: false } : { text: sent.reason, isError: true }
+    const sent = send(sender.id, args.to, args.text, 'agy')
+    return sent.ok ? { text: queuedInWords(sent), isError: false } : { text: sent.reason, isError: true }
   }
   return { text: `The peers server has no tool ${String(name)} with these arguments.`, isError: true }
 }
@@ -1127,17 +1346,38 @@ switch (command) {
   case 'watch':
     await watch(args)
     break
-  case 'send':
-    console.log(JSON.stringify(send(flagOf(args, '--from-id'), flagOf(args, '--to'), await textOfStdin())))
+  case 'send': {
+    // Claude Code's mod is the one caller that names its sender by an id. It is also told how long the oldest of the sender's earlier messages has waited untaken.
+    const sent = send(flagOf(args, '--from-id'), flagOf(args, '--to'), await textOfStdin(), 'claude')
+    const oldest = sent.ok ? sent.earlier.oldestWaitingSentAt : undefined
+    console.log(JSON.stringify(oldest === undefined ? sent : { ...sent, earlierWaitedMs: Date.now() - oldest }))
     break
-  case 'list':
-    console.log(
-      JSON.stringify(
-        livePeers(Date.now())
-          .filter((peer) => peer.id !== (args.includes('--except') ? flagOf(args, '--except') : undefined))
-          .map((peer) => ({ id: peer.id, kind: peer.kind, name: peer.name, cwd: peer.cwd, state: stateOfLive(peer) })),
-      ),
-    )
+  }
+  case 'list': {
+    // With `--as`, the listing is the asker's own: whether it is on the channel itself, and what its messages to each session stand at.
+    const now = Date.now()
+    const asker = args.includes('--as') ? flagOf(args, '--as') : undefined
+    const except = asker ?? (args.includes('--except') ? flagOf(args, '--except') : undefined)
+    const peers = livePeers(now)
+      .filter((peer) => peer.id !== except)
+      .map((peer) => {
+        const carried = asker === undefined ? undefined : carriedIn(join(INBOX, peer.id), asker)
+        const inWords = carried === undefined ? undefined : carriedInWords(carried, now)
+        return {
+          id: peer.id,
+          kind: peer.kind,
+          name: peer.name,
+          cwd: peer.cwd,
+          state: stateOfLive(peer, now),
+          ...(carried === undefined ? {} : { carried }),
+          ...(inWords === undefined ? {} : { carriedInWords: inWords }),
+        }
+      })
+    console.log(JSON.stringify(asker === undefined ? peers : { self: standingOf(asker, now), peers }))
+    break
+  }
+  case 'status':
+    await status(args)
     break
   case 'agy-wait':
     await agyWait()
@@ -1166,11 +1406,9 @@ switch (command) {
   case 'codex-send':
     await codexSend(args)
     break
-  case 'codex-list': {
-    const id = ownCodexSession()
-    if (id !== undefined) console.log(listText(id))
+  case 'codex-list':
+    codexList()
     break
-  }
   case 'codex-leave': {
     const id = ownCodexSession()
     if (id === undefined) break
@@ -1184,7 +1422,7 @@ switch (command) {
   }
   default:
     console.error(
-      'usage: peer.sh watch --id <id> --cwd <dir> --claude-pid <pid> | send --from-id <id> --to <name> | list [--except <id>] | agy-wait | agy-leave | agy-before --agy <pid> | agy-stop --agy <pid> | mcp | codex-join | codex-hook | codex-send --to <name> | codex-list | codex-leave',
+      'usage: peer.sh watch --id <id> --cwd <dir> --claude-pid <pid> | send --from-id <id> --to <name> | list [--as <id> | --except <id>] | status --id <id> [--wait-ms <ms>] | agy-wait | agy-leave | agy-before --agy <pid> | agy-stop --agy <pid> | mcp | codex-join | codex-hook | codex-send --to <name> | codex-list | codex-leave',
     )
     process.exitCode = 2
 }

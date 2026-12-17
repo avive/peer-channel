@@ -5,7 +5,8 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "check": "tsc -p . && claude plugin validate .. && claude plugin test .. && agy plugin validate --strict ../agy-plugin"
+    "test:program": "node --test peer.test.mts && PEER_RUNTIME=node node --test peer.test.mts",
+    "check": "tsc -p . && npm run test:program && claude plugin validate .. && claude plugin test .. && agy plugin validate --strict ../agy-plugin"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

@@ -17,6 +17,7 @@
     ]
   },
   "include": [
-    "../agy-plugin/peer.mts"
+    "../agy-plugin/peer.mts",
+    "peer.test.mts"
   ]
 }
