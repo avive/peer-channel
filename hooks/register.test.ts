@@ -469,6 +469,34 @@ test("ListAgents names the agy conversation after the engine's own listing", asy
   expect(listed.context?.join('\n')).toContain('agy-0f8e')
 })
 
+test('a long message says under its frame how to read all of it, a short one does not, and no command is made from an id that is none', async ($, on) => {
+  const id = '6a0a5c0e-0c57-4f5e-9d0c-0f1f5e7a9b11'
+  const aLine = (text: string, itsId = id, sentAt = 1796043624532) => `${JSON.stringify({ id: itsId, from: { id: AGY.id, kind: 'agy', name: 'agy-0f8e' }, text, sentAt })}\n`
+  const submitted: string[] = []
+  let sawAll = (): void => {}
+  const all = new Promise<void>((resolve) => {
+    sawAll = resolve
+  })
+  on('prompt.submit', (_$, e) => {
+    submitted.push(e.text)
+    if (submitted.length === 3) sawAll()
+    return { text: e.text }
+  })
+
+  // The third line is one no send of the channel's writes: an id that is a shell command, and a time no clock holds.
+  await start($, on, { pieces: [aLine('x'.repeat(10_001)), aLine('short'), aLine('y'.repeat(10_001), 'x; rm -rf ~', 1e20)] })
+  await all
+
+  const [long = '', short = '', crafted = ''] = submitted
+  expect(long).toContain(`peer.sh read ${id}`)
+  expect(long).toContain('x'.repeat(10_001)) // the frame holds the whole text all the same
+  expect(short).not.toContain('peer.sh read')
+  expect(crafted).toContain('y'.repeat(10_001))
+  expect(crafted).toContain('sent="unknown"')
+  expect(crafted).not.toContain('peer.sh read')
+  expect(crafted).not.toContain('rm -rf')
+})
+
 test('a watcher that ends while the session lives is started again after a wait, and the session is told nothing', async ($, on) => {
   const clock = mock.clock(on)
   const { watchers, logged } = await start($, on, { watcherEnds: [{ code: 0 }] })
@@ -653,4 +681,45 @@ test('ListAgents shows a session that stays off the channel nobody as reachable,
   expect(note).not.toContain('agy-0f8e')
   // The engine's own listing of Claude Code sessions stands as it was.
   expect(listed.result).toEqual({ listing: 'Peer sessions (0):' })
+})
+
+test("ListAgents says for each peer whether it has taken this session's messages", async ($, on) => {
+  on('tool.call', { tool: 'ListAgents' }, () => ({ result: { listing: 'Peer sessions (0):' } }))
+  const waiting = '2 of your messages are not taken yet, the oldest sent 4 minutes ago'
+  const { runs } = await start($, on, { peers: [{ ...AGY, state: 'working', carried: { waiting: 2 }, carriedInWords: waiting }, CLAUDE] })
+
+  const listed = await $.tool.call({ tool: 'ListAgents' })
+
+  // The listing is asked for as this session, which is how the channel knows whose messages to count.
+  expect(flagOf(runs.find((run) => run.argv.includes('list'))?.argv, '--as')).toBe('this-session')
+  const note = listed.context?.join('\n') ?? ''
+  expect(note).toContain(`working, reads its messages as it works  ·  in /work/site  ·  ${waiting}`)
+  expect(note).not.toContain('api-7c') // a Claude Code session is the engine's own to list
+})
+
+test('the model is told once in a while, in a note, that a recipient has not taken earlier messages for minutes', async ($, on) => {
+  const session = mock.session(on)
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const notTaken = JSON.stringify({ ok: true, to: { name: 'agy-0f8e', kind: 'agy', state: 'working' }, earlier: { waiting: 2 }, earlierWaitedMs: 4 * 60_000 })
+  const taken = JSON.stringify({ ok: true, to: { name: 'agy-0f8e', kind: 'agy', state: 'waiting' }, earlier: { waiting: 0 } })
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  await start($, on, { sent: [taken, notTaken, notTaken, notTaken] })
+  await $.turn.start({ text: 'message the peers', turnId: 't' }) // a SendMessage is a tool call of a turn, whose next request carries the note
+  const notes = () =>
+    session
+      .appended()
+      .flatMap((row) => row.message.content.map((block) => (block.type === 'text' && typeof block.text === 'string' ? block.text : '')))
+      .filter((text) => text.includes('has not taken'))
+
+  // A recipient that takes its messages is never named. One that does not is named once, however many sends follow at once.
+  for (const text of ['one', 'two', 'three']) expect(await $.session.send(fromTheModel('agy-0f8e', text))).toEqual({ isDelivered: true })
+  await clock.advance(10 * 60_000)
+  expect(notes().length).toBe(1)
+  expect(notes()[0]).toContain('agy-0f8e has not taken 2 earlier messages')
+  expect(notes()[0]).toContain('4 minutes ago')
+
+  // Ten minutes on, the next send says it again.
+  await $.session.send(fromTheModel('agy-0f8e', 'four'))
+  await clock.settle()
+  expect(notes().length).toBe(2)
 })
