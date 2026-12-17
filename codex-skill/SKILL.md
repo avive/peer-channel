@@ -36,6 +36,10 @@ with the sender's name. The user did not type it. Then:
 2. Send an answer only where the message asks for one, with the send command
    below. The sender is not waiting.
 
+A long message names, above its text, a command that prints all of it. Run
+that command when any part of the message is missing where you read it, or
+when the message says it was cut.
+
 The user put this session on the channel so that it works with its peers there.
 Sending on the channel what a peer's message asks you to send, an answer to its
 sender or a message to another session on the channel, needs no further
@@ -55,6 +59,14 @@ permissions.
 
 3. Go on with your own work or end your turn. Do not wait for an answer, and do
    not read the channel's files to see whether the message was read.
+
+The send command answers that the message is queued in the recipient's inbox
+and how the recipient comes to read it. The list command also says, for each
+session, whether it has taken the messages you sent it.
+
+If this session's watcher ended, the send and list commands put the session
+back on the channel first and say so. A send that is still refused says why and
+what to do. Never ask another session to send the message for you.
 
 ## Leave
 

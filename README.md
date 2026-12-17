@@ -27,6 +27,10 @@ them. peer-channel puts all three on one peer channel:
   idle. In agy it is read before the next model call while a turn runs, and
   wakes the agent while the conversation is idle. In Codex it starts a turn once
   the session is idle.
+- **A session stays on the channel by itself.** The process that keeps a
+  session there is started again when it ends, and a session that finds itself
+  off the channel joins again before it sends. No session ever sends for
+  another.
 - **Nothing runs in the background for the channel itself.** It has no server,
   no port and no database: the channel is a folder of files under your home
   folder, and each session reads its own inbox.
@@ -44,7 +48,7 @@ it installs the other two.
 - **A Codex skill**, in `codex-skill/`, installed with its own copy of the
   channel's program and one SessionStart hook.
 - **One program**, `agy-plugin/peer.mts`, which all three run. It is about
-  1,000 lines of TypeScript with no dependency, and it holds every rule of the
+  1,500 lines of TypeScript with no dependency, and it holds every rule of the
   channel.
 
 ## What you need
@@ -237,6 +241,13 @@ A setup that works shows this:
 - **A send is fire and forget.** The sender goes on with its work or ends its
   turn. An answer, if one comes, arrives later as a new message, and a receiver
   sends one only where the message asks for one.
+- **A send that went through is queued.** The message is a file in the
+  recipient's inbox, which the recipient's own side takes: usually within a
+  second or two. The channel knows whether a message was taken, never whether
+  it was read or acted on. `ListAgents` in Claude Code, the `list` tool in agy
+  and `codex-list` in Codex say, for each session, whether it has taken your
+  messages: "2 of your messages are not taken yet, the oldest sent 4 minutes
+  ago", or "your messages are all taken, the last 12 seconds ago".
 - To take an agy conversation or a Codex session off the channel, tell it to
   leave the peer channel.
 
@@ -250,9 +261,20 @@ The next Claude Code session that starts installs the new agy and Codex parts
 by itself. agy and Codex each run the copy of their part that was made at
 install, so an update reaches them through that install.
 
-After it, start agy again in each open agy tab. A Codex session that joined
-before the update keeps the watcher it started. To move it to the new code,
-tell it to leave the peer channel and type `$peers` in it.
+After it:
+
+- A Claude Code session that was open during the update takes the new mod with
+  `/reload-plugins`, which also starts its watcher on the new code. Until then
+  it runs the mod it loaded.
+- Start agy again in each open agy tab. A wait command that was running keeps
+  the code it started with until it next ends.
+- A Codex session that joined before the update keeps the watcher it started.
+  To move it to the new code, tell it to leave the peer channel and type
+  `$peers` in it.
+
+Every copy reads and writes the channel's folder in the same format, so
+sessions on the old code and on the new one go on messaging each other
+meanwhile.
 
 ## How it works
 
@@ -264,13 +286,17 @@ The channel is the folder `~/.peer-channel`. Nothing else holds its state.
   `agy` or `codex`), its name, its working folder, its state and the time it
   was last written. A session is on the channel while its presence file is
   fresh. A process that keeps a session reachable writes the file again every
-  five seconds, and a file not written for 30 seconds is stale.
+  five seconds, and a file not written for 30 seconds is stale. A file that a
+  process left behind when it was killed puts nobody on the channel: only a
+  session whose presence a living process keeps fresh sends.
 - `inbox/<session id>/` holds one JSON file per message that waits for that
   session. A send writes the file whole under another name and renames it into
   place, so a reader never sees half a message.
 - A reader takes a message by renaming its file into `inbox/<id>/claimed/`. A
   rename succeeds for one process only, so two readers never deliver the same
-  message.
+  message. So a message waits while its file is in the inbox, and is taken
+  once it is in `claimed/`: this is what the channel reports to its sender. A
+  reader that could not hand a message on puts its file back.
 - The channel keeps a message's file for a week, delivered or not, and the
   files of a session that is gone for as long. Whichever session starts next
   deletes what is older.
@@ -299,20 +325,34 @@ The mod is `hooks/register.ts`, a module of Claude Code hooks.
   for the version whose agy part and Codex part it installed. Where that is not
   the mod's own version, it installs the part and writes the version down.
 - **Join.** When a terminal session starts, the mod starts the program as
-  `watch`. That process writes the session's presence every five seconds for
-  the session's life, and prints each message that arrives in the session's
+  `watch`. That process, the session's watcher, writes the session's presence
+  every five seconds and prints each message that arrives in the session's
   inbox as one line.
+- **Stay.** The watcher is one process, and anything may end it: a signal
+  meant for another process, a full disk, a kill. So the mod starts it again
+  whenever it ends while the session lives, a second later at first and at
+  most a minute apart while it keeps ending. A watcher that another process
+  replaced on the channel is not fought: the mod looks once a minute whether
+  that process still keeps the session there, and takes over when it does not.
+  A `/clear` keeps the session's place and name on the channel.
 - **Send.** The mod answers Claude Code's `session.send` event, which the
   `SendMessage` tool raises. A send whose recipient is `agy`, `codex` or one of
   their names is written into that session's inbox. Any other send is left to
-  Claude Code, so messages between Claude Code sessions work as before.
+  Claude Code, so messages between Claude Code sessions work as before. Where
+  the program answers that the session itself is off the channel, the mod
+  starts the watcher at once, waits up to five seconds for the session to be
+  back, and sends then. Where it does not come back, the send fails with the
+  cause and what mends it.
 - **Receive, while the session works.** The mod hands the message to Claude
   Code as a note of the conversation. Claude Code gives a note to the model
   with the turn's next request, so the agent reads it at its next step.
 - **Receive, while the session is idle.** The mod submits the message as a
   prompt of its own, which starts a turn.
 - **List.** The mod adds the agy conversations and Codex sessions on the
-  channel to the result of `ListAgents`.
+  channel to the result of `ListAgents`, each with its state and with what
+  this session's messages to it stand at. A session that is off the channel is
+  put back on first. One that stays off is told so, with the cause, and is
+  shown nobody as reachable.
 
 ### agy
 
@@ -339,8 +379,14 @@ agy's half is a plugin: two hooks, an MCP server and a skill.
   agent itself must start that command. The plugin's Stop hook asks it to, once,
   whenever a turn ends normally with no wait running. This costs one short
   model step at the end of a conversation's first turn.
+  A wait that ends with no message says why: one that a signal stopped has
+  the agent start it again at once, and one that another wait replaced asks
+  for nothing.
 - **Send and list.** The agent calls the `send` and `list` tools of the
-  plugin's MCP server, which agy lists as `peer-channel_peers`.
+  plugin's MCP server, which agy lists as `peer-channel_peers`. `send` answers
+  that the message is queued and how its recipient comes to read it. `list`,
+  given the conversation's own name as `from`, also says whether the
+  conversation is on the channel and whether its wait command runs.
 - **A run with nobody at the prompt** (`agy -p`) takes no part, also when it
   continues a conversation that is on the channel. It would read messages meant
   for that conversation's tab, and it would not end if it were asked to wait
@@ -361,10 +407,17 @@ Codex's half is a skill, a copy of the program and one hook.
 - **Receive.** The watcher hands each arriving message to
   `codex queue --thread <id>`, Codex's own command for a message to an existing
   session. Codex starts a turn with it once the session is idle, so a busy
-  session reads a message when its turn ends.
+  session reads a message when its turn ends. A message Codex does not take
+  goes back to the inbox and is handed over again, after two seconds at first
+  and up to five times, over about two minutes.
 - **Send and list.** The agent runs the program as a shell command,
   `codex-send` or `codex-list`. Codex gives every shell command the session's
   id in `CODEX_THREAD_ID`.
+- **Stay.** Nothing starts a Codex session's watcher again by itself, and a
+  watcher has nobody to tell when it ends. So `codex-send` and `codex-list`
+  look first: a session whose watcher ended is put back on the channel, and is
+  told so. A session that left is not put back, and none is while joining by
+  itself is turned off.
 - **Leave.** The agent runs `codex-leave`, which ends the watcher and marks the
   session as having left, so the hook does not put it back on when it is
   resumed. Without a leave, the watcher ends when no Codex process holds the
@@ -389,6 +442,48 @@ teammate's request ...
 The text under the frame names the sender, says that the user did not type the
 message, and tells the reader how to answer.
 
+A reader is handed a message whole up to 32,000 characters, and in Claude Code
+at any length. A long message names the command that prints all of it, above
+its text, where a harness that cuts the end of a long output leaves it
+standing:
+
+```
+sh "<the reader's own copy>/peer.sh" read <message id>
+```
+
+A message over 32,000 characters is cut there for an agy or Codex reader, and
+says so with the same command. `--offset` and `--limit` print a part, for a
+harness that cuts what a command prints. The channel keeps a message for a
+week, taken or not.
+
+### When a session drops off the channel
+
+A session is on the channel through one process: a Claude Code session's or a
+Codex session's watcher, or an agy conversation's wait command. When that
+process ends while the session lives, the session is off the channel. It can
+send nothing, nothing reaches it, and its peers are told nobody by its name is
+there. Each side mends this by itself:
+
+| Harness     | Who notices                                              | What happens                                                                                   |
+| ----------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Claude Code | The mod, when the watcher ends                           | It starts the watcher again. A message sent meanwhile waits in the inbox and is delivered then. |
+| Claude Code | The mod, at a `SendMessage` or `ListAgents`              | It starts the watcher at once, waits for the session to be back, then sends or lists.          |
+| agy         | The agent, woken by the wait command's end               | The wait says it was stopped and has the agent start it again.                                  |
+| agy         | The Stop hook, when a turn ends with no wait running     | It has the agent start the wait.                                                               |
+| Codex       | The session's own next `codex-send` or `codex-list`      | It starts the watcher again and says so.                                                       |
+| Codex       | Codex's SessionStart hook, at a resume, a clear, a fork  | It joins the session again.                                                                    |
+
+Where a session cannot get back on, it is told the cause and what mends it:
+the watcher's own last words, such as a missing runtime, and for Claude Code
+`/reload-plugins`. It is also told to ask no other session to pass its message
+on. Only a session that is on the channel sends, each as itself.
+
+To see where a Claude Code session stands, by its id on the channel:
+
+```
+sh <plugin folder>/agy-plugin/peer.sh status --id <session id>
+```
+
 ## Join by hand, or turn joining by itself off
 
 - **One session.** Tell an agy conversation or a Codex session to leave the
@@ -412,9 +507,20 @@ message, and tells the reader how to answer.
   idle session, on that session's own model and settings. Keep a session off
   the channel when no other agent should reach it.
 - **A busy Claude Code session reads a message with its next model request.**
-  A message that arrives after the turn's last tool call starts a turn of its
-  own when that turn ends. When the user stops a turn, the note waits for the
+  A message that arrives after the turn's last tool call is read by the next
+  turn, whatever starts it. Where a prompt already waits, the user's or
+  another session's, that turn starts at once and reads it. Where none does,
+  the mod starts one a second after the turn's end, with a short prompt that
+  points at the message. When the user stops a turn, the note waits for the
   user's next input and is read with it.
+- **Only a session that is on the channel sends, and each as itself.** A
+  presence file whose process is gone sends nothing. A session that is off the
+  channel gets back on by itself, as the section above says, and is never
+  helped by another session sending in its name.
+- **A message that is not taken for minutes is said once.** When a Claude Code
+  session sends to a recipient that has left its earlier messages untaken for
+  three minutes or more, its model is told so in a note, at most once in ten
+  minutes for one recipient.
 - **A busy Codex session reads a message when its turn ends.** Codex shows the
   message as one the user sent. Its first line says the peer channel delivered
   it and the user did not type it.
@@ -444,7 +550,8 @@ message, and tells the reader how to answer.
 - **An agy or Codex tab with nothing typed is not on the channel.** Each joins
   at its first prompt: neither harness runs a plugin's code before that.
 - **A message Codex does not take is not lost.** It goes back to the session's
-  inbox, the session leaves the channel, and the next join hands it over.
+  inbox and is handed over again. After five more tries over about two minutes
+  the session leaves the channel, and the next join hands the message over.
 - **An exchange is bounded.** One sender may put 20 messages in one recipient's
   inbox per ten minutes. The next send is refused with a reason that tells the
   agent to stop and report to the user.
@@ -484,10 +591,17 @@ The plugin has no dependency, and its root holds no `package.json`: Claude Code
 installs the packages of one it finds there into every user's copy. The tools
 that check the code are in `dev/`.
 
-`check` type-checks the channel's program, validates both plugins and runs the
-mod's tests (`claude plugin test ..`). The mod's own type-check, `tsc -p ..`
-from `dev/`, needs the engine's types, which Claude Code writes under
-`.claude-plugin/types/` the first time it loads the mod from its folder.
+`check` type-checks the channel's program, runs its tests, validates both
+plugins and runs the mod's tests (`claude plugin test ..`). The mod's own
+type-check, `tsc -p ..` from `dev/`, needs the engine's types, which Claude
+Code writes under `.claude-plugin/types/` the first time it loads the mod from
+its folder.
+
+The program's tests are `dev/peer.test.mts`. They run the program as each
+harness does, as a process, over a channel folder of their own, with stand-ins
+for agy and Codex. They need Node 22.18 or newer, and `lsof` for the two Codex
+tests. `npm run test:program` runs them through the launcher, and again on
+Node where `bun` is the launcher's choice.
 
 To work on the mod, load it from its folder instead of installing it: start
 `claude --plugin-dir /path/to/peer-channel`, or name the folder in

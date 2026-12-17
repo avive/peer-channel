@@ -51,12 +51,30 @@ While you work, a message reaches you as a system message before your next
 step, in the same frame. It ends no wait command, so there is none to start
 again for it. Act on the message and answer it the same way.
 
+A long message names, above its text, a command that prints all of it. Run
+that command when any part of the message is missing where you read it, or
+when the message says it was cut. Do not look for the message in the channel's
+files yourself.
+
+When the wait command ends with no message and says it was stopped from
+outside, start it again at once, as it says: until then no peer can reach you
+while you are idle.
+
 ## Send a message
 
 1. Call the `list` tool of the same MCP server for the names on the channel.
-2. Call its `send` tool with `from`, `to` and `text`.
+   With `from` set to this conversation's name, it also says whether this
+   conversation is on the channel and whether each session has taken the
+   messages you sent it.
+2. Call its `send` tool with `from`, `to` and `text`. It answers that the
+   message is queued in the recipient's inbox and how the recipient comes to
+   read it.
 3. Go on with your own work or end your turn. Do not wait for an answer, and do
    not read the channel's files to see whether the message was read.
+
+A send that is refused because this conversation is not on the channel says how
+to get back on: start the wait command, then send again. Never ask another
+session to send the message for you.
 
 ## Leave
 
