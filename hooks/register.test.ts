@@ -297,18 +297,33 @@ test("a message that arrives during a turn becomes a note of the conversation, a
   expect(submitted).toEqual([])
 })
 
-test("a note with no tool result of the turn after it, whatever other rows are stored, starts a turn when that turn ends", async ($, on) => {
+test("a note with no tool result of the turn after it, whatever other rows are stored, starts a turn a moment after that turn ends", async ($, on) => {
   // A subagent's tool result and a block of the model's own answer are stored after the note: neither is followed by a request of the turn.
-  const { submitted, noted } = await aTurnInWhichAMessageArrives($, on, async () => {
+  const { submitted, noted, clock } = await aTurnInWhichAMessageArrives($, on, async () => {
     await $.session.append(aToolResult('a-subagent'))
     await $.session.append(aResponseRow())
   })
 
   expect(noted.map(({ type, agentId }) => ({ type, agentId }))).toEqual([{ type: 'user', agentId: undefined }])
+  // Nothing at the turn's end itself: a prompt that already waits would start a turn that reads the note.
+  expect(submitted).toEqual([])
+  await clock.advance(1_000)
   // One prompt wakes the session for the note. The message itself is in the note alone, never a second time in the prompt.
   expect(submitted.length).toBe(1)
   expect(submitted[0]).toContain('agy-0f8e')
   expect(submitted[0]).not.toContain('Done. Review?')
+})
+
+test("a turn that starts before the session is woken reads the note, and the session is not woken for it a second time", async ($, on) => {
+  const { submitted, clock } = await aTurnInWhichAMessageArrives($, on, () => Promise.resolve())
+
+  // A prompt that was already waiting, the user's or another session's, starts the next turn at once: its first request carries the note.
+  await $.turn.start({ text: 'the prompt that was waiting', turnId: 'u' })
+  await clock.advance(5_000)
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 'u', reason: 'answer' })
+  await clock.advance(5_000)
+
+  expect(submitted).toEqual([])
 })
 
 test("a run with nobody at the prompt stays off the channel: no watcher, nobody of the channel in its listing, and its sends are the engine's own", async ($, on) => {

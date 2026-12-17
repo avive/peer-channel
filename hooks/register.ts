@@ -66,6 +66,8 @@ const LOOKS_AGAIN_AFTER_MS = 60_000
 const BACK_ON_WITHIN_MS = 5_000
 /** After this many watchers in a row that ended young, the user is told once that the session is off the channel. */
 const TOLD_AFTER_YOUNG_ENDS = 3
+/** How long after a turn's end the session is woken for a note that turn did not read. A turn that starts meanwhile reads the note, and no prompt is needed. */
+const WAKES_AFTER_MS = 1_000
 /** From this length on, a message says under its frame how to read all of it, should a part of it be missing. */
 const A_LONG_MESSAGE_CHARS = 10_000
 /** The model is told that a recipient has not taken this session's earlier messages once the oldest has waited this long, and for one recipient at most this often. */
@@ -432,6 +434,16 @@ let isInATurn = false
  */
 let notedAndUnread: ArrivedMessage[] = []
 
+/**
+ * The messages in notes that a turn which ran to its end did not read. The engine gives a waiting
+ * note to the next turn's first request, whatever starts that turn, so these are read by the next
+ * turn, and the session is woken for them only when none starts by itself.
+ */
+let waitsForATurn: ArrivedMessage[] = []
+
+/** The wait after a turn's end before the session is woken for `waitsForATurn`. A turn that starts first ends it. */
+let wakeUp: Timer | undefined
+
 /** The messages of the running turn that the engine did not take as a note. They go in as prompts when the turn ends. */
 let notTakenAsNotes: ArrivedMessage[] = []
 
@@ -454,14 +466,16 @@ async function submitAsAPrompt($: EngineInterface, message: ArrivedMessage, subm
 }
 
 /**
- * The prompt that starts a turn for notes no model request has carried. The notes hold the
- * messages: the turn's first request gives them to the model. It tells the model to do nothing
- * for a message it has acted on, since a request may have carried a note just before the turn ended.
+ * The prompt that starts a turn for notes no turn has read. The notes hold the messages: the
+ * turn's first request gives them to the model beside this prompt. It is submitted only after the
+ * session stayed idle for a moment past the turn's end, so no turn in between has read them. One
+ * case is left: a request may have carried a note just before its turn ended, and then no note is
+ * beside the prompt, which the last sentence covers.
  */
 function wakeUpFor(unread: readonly ArrivedMessage[]): string {
   const senders = [...new Set(unread.map((message) => message.from.name))].join(', ')
-  const what = unread.length === 1 ? 'a message' : `${unread.length} messages`
-  return `The peer channel delivered ${what} from ${senders} as the last turn was ending. Each is in a note of the peer-channel plugin with this prompt, inside a <peer-message> frame. Act on what you have not acted on yet, as its note says. Do nothing for a message you have already acted on.`
+  const isOne = unread.length === 1
+  return `The peer channel delivered ${isOne ? 'a message' : `${unread.length} messages`} from ${senders} while the last turn was ending, too late for that turn to read ${isOne ? 'it' : 'them'}. ${isOne ? 'It is' : 'Each is'} in a note of the peer-channel plugin beside this prompt, inside a <peer-message> frame, and no turn has acted on ${isOne ? 'it' : 'them'} yet. Act on ${isOne ? 'it' : 'each'} as its note says. If no such note is beside this prompt, the last turn read it after all: do nothing then.`
 }
 
 /**
@@ -488,6 +502,7 @@ function deliver($: EngineInterface, message: ArrivedMessage): void {
       if (refusal === undefined) return
       // The engine took no note, so the message goes in as a prompt: when the turn ends, or now if it has.
       notedAndUnread = notedAndUnread.filter((noted) => noted !== message)
+      waitsForATurn = waitsForATurn.filter((noted) => noted !== message)
       if (isInATurn) notTakenAsNotes.push(message)
       else void submitAsAPrompt($, message)
     })
@@ -748,7 +763,12 @@ export const register: Register = (on) => {
   }).catch(($) => ({ text: `The install did not run. With agy installed, run: agy plugin install ${agyHalf($)}` }))
 
   on('turn.start', (_$, e, next) => {
-    if (e.agentId === undefined) isInATurn = true
+    if (e.agentId !== undefined) return next(e) // a subagent's turn is not the session's
+    isInATurn = true
+    // This turn's first request carries every note that waits, so nothing is left to wake the session for.
+    waitsForATurn = []
+    wakeUp?.cancel()
+    wakeUp = undefined
     return next(e)
   })
 
@@ -777,8 +797,26 @@ export const register: Register = (on) => {
     held = []
     for (const { message, submits } of waiting) void submitAsAPrompt($, message, submits + 1)
     for (const message of notNoted) void submitAsAPrompt($, message)
-    // A prompt the engine drops loses nothing: the notes wait for the user's next turn.
-    if (unread.length > 0) void $.prompt.submit({ text: wakeUpFor(unread) }).catch(() => undefined)
+    if (unread.length === 0) return next(e)
+    // Whatever starts the next turn, its first request carries these notes. A prompt that already
+    // waits, of the user's, of another session's or of a peer's message, starts that turn at once,
+    // and a prompt of this mod's behind it would only ask the model to read them a second time. So
+    // the session is woken for them after a moment, and only when no turn has started by then.
+    waitsForATurn.push(...unread)
+    wakeUp?.cancel()
+    const wake = (): void => {
+      wakeUp = undefined
+      const unreadStill = waitsForATurn
+      waitsForATurn = []
+      if (isInATurn || unreadStill.length === 0) return
+      // A prompt the engine drops loses nothing: the notes wait for the user's next turn.
+      void $.prompt.submit({ text: wakeUpFor(unreadStill) }).catch(() => undefined)
+    }
+    try {
+      wakeUp = $.clock.after(WAKES_AFTER_MS, wake)
+    } catch {
+      wake() // with no timer to wait on, the session is woken at once, as it is better woken twice than not at all
+    }
     return next(e)
   })
 
