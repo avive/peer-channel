@@ -718,7 +718,8 @@ function inheritTabIdentity(
     writeHome(oldId, { pid: 0, startedAt: '', inputDigest: oldHome.inputDigest })
   }
   const oldPresence = readPresence(oldId)
-  if (oldPresence !== undefined && oldPresence.state === 'waiting' && oldPresence.pid !== process.pid) {
+  // As at a leave: only a fresh waiting presence names a process that is still the cleared conversation's wait.
+  if (oldPresence !== undefined && oldPresence.state === 'waiting' && oldPresence.pid !== process.pid && isFresh(oldPresence, now)) {
     try {
       process.kill(oldPresence.pid, 'SIGTERM')
     } catch {

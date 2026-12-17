@@ -434,6 +434,24 @@ test('an agy tab keeps its name on the channel and its waiting messages when its
   assert.equal(channel.waiting(AFTER_THE_CLEAR).length, 1)
 })
 
+test('a cleared conversation whose wait ended long ago has no process signalled in its name', async (t) => {
+  const channel = aChannel(t)
+  const AFTER_THE_CLEAR = '44444444-4444-4444-8444-444444444444'
+  const beforeAModelCall = (conversationId: string, lastUserInput: string): string =>
+    channel.run(['agy-before', '--agy', String(process.pid)], { stdin: JSON.stringify({ conversationId, cwd: '/work', invocationNum: 0, initialNumSteps: 1, lastUserInput }) }).stdout
+  beforeAModelCall(AGY, 'start')
+  // The conversation's wait ended ten minutes ago, and its process id has gone to a process that has nothing to do with the channel.
+  const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+  t.after(() => bystander.kill('SIGKILL'))
+  const ended = new Promise<string>((resolve) => bystander.on('exit', (code, signal) => resolve(String(signal ?? code))))
+  channel.writePresence(AGY, 'agy', 'agy-3333', { pid: bystander.pid ?? 0, agoMs: 10 * 60_000 })
+
+  beforeAModelCall(AFTER_THE_CLEAR, 'a new start')
+
+  assert.equal(channel.presence(AFTER_THE_CLEAR)?.name, 'agy-3333')
+  assert.equal(await Promise.race([ended, sleep(700).then(() => 'still runs')]), 'still runs')
+})
+
 test('a leave signals no process that only an old presence file names', async (t) => {
   const channel = aChannel(t)
   // A wait command that ended long ago left its presence behind, and its process id has gone to a process that has nothing to do with the channel.
