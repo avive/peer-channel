@@ -31,9 +31,18 @@ const THE_CHANNELS_FOLDER = `"${HOME}/.peer-channel"`
 /** The channel's hook as the mod writes it into that file. */
 const THE_CHANNELS_HOOK = { matcher: 'startup|resume|clear|fork', hooks: [{ type: 'command', command: `sh "${CODEX_HOME}/skills/peers/peer.sh" codex-hook`, timeout: 15 }] }
 
+/** How one watcher of a test ends: its exit code or the signal that ended it, what it wrote to standard error first, and what it waits for before it ends. */
+type WatcherEnd = { code: number | null; signal?: string; stderr?: string; after?: Promise<void> }
+
 /**
  * Starts the mod over a channel program that lists `peers`, answers a send with `sent`, and whose
- * watcher writes `pieces` and then stays open. The mod's own files read as "current". `hasCodex`
+ * watcher writes `pieces` and then stays open. `sent` may be a list: the answers to one send after
+ * another, the last for every send after. `watcherEnds` has the first watchers end, one entry for
+ * each in the order they start, and every watcher after them stays open. `channel` says whether
+ * the program finds the session on the channel, and why not, or that it cannot be asked at all: a
+ * test changes it as it goes, and `joinsWhenWatched` has every watcher that starts put the session
+ * on it.
+ * The mod's own files read as "current". `hasCodex`
  * gives the machine Codex's folder, `codexHooks` is the text of Codex's hooks file and
  * `codexConfig` that of its config file, where the user has one, and `codexRefusesItsConfig` has
  * Codex fail when asked to read its config. `installedVersions` is what the mod's store holds: the version whose half was
@@ -46,8 +55,11 @@ const start = async (
   $: Engine,
   on: On,
   {
-    peers = [AGY, CLAUDE],
-    sent = '{"ok":true}',
+    peers = [AGY, CLAUDE] as Record<string, unknown>[],
+    sent = '{"ok":true}' as string | string[],
+    watcherEnds = [] as WatcherEnd[],
+    channel = { isOn: true } as { isOn: boolean; cause?: string; cannotBeAsked?: boolean },
+    joinsWhenWatched = false,
     pieces = [] as string[],
     piecesComeAfter = Promise.resolve(),
     isInteractive = true,
@@ -62,7 +74,7 @@ const start = async (
   const engineSends: string[] = []
   const logged: string[] = []
   const written: { path: string; text: string }[] = []
-  const watchers = { started: 0 }
+  const watchers = { started: 0, waitingForAStart: [] as (() => void)[] }
   let thePiecesWereTaken = (): void => {}
   const piecesWereTaken = new Promise<void>((resolve) => {
     thePiecesWereTaken = resolve
@@ -97,16 +109,36 @@ const start = async (
     return { value: undefined }
   })
   on('process.spawn', async function* () {
+    const end = watcherEnds[watchers.started]
     watchers.started += 1
+    if (joinsWhenWatched) channel.isOn = true
+    for (const answerNow of watchers.waitingForAStart.splice(0)) answerNow()
+    if (end !== undefined) {
+      await end.after
+      if (end.stderr !== undefined) yield { stream: 'stderr' as const, text: end.stderr }
+      return { value: { code: end.code, signal: end.signal ?? null } }
+    }
     await piecesComeAfter
     for (const text of pieces) yield { stream: 'stdout' as const, text }
     thePiecesWereTaken() // the reader asked for the piece after the last
-    await new Promise(() => {}) // the watcher runs for the session's life
+    return await new Promise<never>(() => {}) // the watcher runs for the session's life
   })
-  on('process.run', (_$, e) => {
+  let sends = 0
+  on('process.run', async (_$, e) => {
     runs.push({ argv: e.argv, stdin: e.init?.stdin })
     if (e.argv[0] === 'codex') return RAN('', codexRefusesItsConfig ? 1 : 0)
-    return RAN(e.argv.includes('list') ? JSON.stringify(peers) : sent)
+    if (e.argv.includes('status')) {
+      if (channel.cannotBeAsked === true) return RAN('', 127)
+      // Asked to wait for a session that is off the channel, the program answers once the watcher that was just started had its time.
+      if (e.argv.includes('--wait-ms') && !channel.isOn) await new Promise<void>((resolve) => watchers.waitingForAStart.push(resolve))
+      return RAN(JSON.stringify({ id: 'this-session', isOn: channel.isOn, cause: channel.cause }))
+    }
+    // The mod's own listing names the session it asks as, and is answered where that session stands too.
+    if (e.argv.includes('list')) return RAN(JSON.stringify(e.argv.includes('--as') ? { self: { id: 'this-session', isOn: channel.isOn, cause: channel.cause }, peers } : peers))
+    if (typeof sent === 'string') return RAN(sent)
+    const answer = sent[Math.min(sends, sent.length - 1)] ?? '{"ok":true}'
+    sends += 1
+    return RAN(answer)
   })
   on('session.send', (_$, e) => {
     engineSends.push(e.to)
@@ -114,7 +146,7 @@ const start = async (
   })
   await $.session.start({ cwd: '/work/api', surface: isInteractive ? 'terminal' : null, isInteractive })
 
-  return { runs, engineSends, logged, written, watchers, piecesWereTaken, store }
+  return { runs, engineSends, logged, written, watchers, piecesWereTaken, store, channel }
 }
 
 test('a SendMessage to agy or to a Codex session goes into the channel, and the engine is not asked to deliver it', async ($, on) => {
@@ -253,7 +285,7 @@ const aTurnInWhichAMessageArrives = async ($: Engine, on: On, afterItArrived: ()
   await afterItArrived()
   await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 't', reason: 'answer' })
   await clock.settle()
-  return { submitted, noted }
+  return { submitted, noted, clock }
 }
 
 test("a message that arrives during a turn becomes a note of the conversation, and a tool result of the turn after it means the turn's end starts no turn", async ($, on) => {
@@ -435,4 +467,190 @@ test("ListAgents names the agy conversation after the engine's own listing", asy
 
   expect(listed.result).toEqual({ listing: 'Peer sessions (1):\n  api-7c' })
   expect(listed.context?.join('\n')).toContain('agy-0f8e')
+})
+
+test('a watcher that ends while the session lives is started again after a wait, and the session is told nothing', async ($, on) => {
+  const clock = mock.clock(on)
+  const { watchers, logged } = await start($, on, { watcherEnds: [{ code: 0 }] })
+  await clock.settle()
+  expect(watchers.started).toBe(1)
+
+  await clock.advance(1_999)
+  expect(watchers.started).toBe(1)
+  await clock.advance(1)
+  expect(watchers.started).toBe(2)
+  expect(logged.filter((line) => line.includes('off the peer channel'))).toEqual([])
+})
+
+test('a watcher that ran long is followed by the next one a second later', async ($, on) => {
+  const clock = mock.clock(on)
+  const { watchers } = await start($, on, { watcherEnds: [{ code: null, signal: 'SIGKILL', after: clock.sleep(60_000) }] })
+  await clock.advance(60_000)
+  expect(watchers.started).toBe(1)
+
+  await clock.advance(1_000)
+  expect(watchers.started).toBe(2)
+})
+
+test('the wait grows while watchers end young, and the user is told once that the session is off the channel, with the cause', async ($, on) => {
+  const clock = mock.clock(on)
+  const needsARuntime = { code: 127, stderr: 'The peer channel needs bun (https://bun.sh) or Node 22.18 or newer on the PATH.\n' }
+  const { watchers, logged } = await start($, on, { watcherEnds: Array.from({ length: 6 }, () => needsARuntime) })
+  await clock.settle()
+
+  const startedAfter: number[] = []
+  for (const wait of [2_000, 5_000, 15_000, 30_000, 60_000, 60_000]) {
+    await clock.advance(wait - 1)
+    const before = watchers.started
+    await clock.advance(1)
+    startedAfter.push(watchers.started - before)
+  }
+
+  // Each wait started exactly one watcher, and not before it was over.
+  expect(startedAfter).toEqual([1, 1, 1, 1, 1, 1])
+  const told = logged.filter((line) => line.includes('off the peer channel'))
+  expect(told.length).toBe(1)
+  expect(told[0]).toContain('exit code 127')
+  expect(told[0]).toContain('needs bun')
+  expect(told[0]).toContain('/reload-plugins')
+})
+
+test('a watcher that gave way to another process is not started again while that process keeps the session on the channel, and is once it does not', async ($, on) => {
+  const clock = mock.clock(on)
+  const { watchers, runs, channel } = await start($, on, { watcherEnds: [{ code: 3 }] })
+  await clock.settle()
+
+  await clock.advance(60_000)
+  expect(runs.filter((run) => run.argv.includes('status')).length).toBe(1)
+  expect(watchers.started).toBe(1)
+
+  // Where the program cannot be asked, the other process may be keeping the session on the channel well: nothing is taken over.
+  channel.cannotBeAsked = true
+  await clock.advance(60_000)
+  expect(watchers.started).toBe(1)
+
+  Object.assign(channel, { cannotBeAsked: false, isOn: false })
+  await clock.advance(60_000)
+  expect(watchers.started).toBe(2)
+})
+
+test('a session that ends starts no watcher again, and one that was only cleared does', async ($, on) => {
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  const clock = mock.clock(on)
+  const { watchers } = await start($, on, { watcherEnds: [{ code: 0 }, { code: 0 }] })
+  await clock.settle()
+
+  // A /clear goes on in the same process, under another session id and with no session.start.
+  await $.session.end({ reason: 'clear', sessionId: 'this-session', resume: { id: 'this-session' } })
+  await clock.advance(2_000)
+  expect(watchers.started).toBe(2)
+
+  await $.session.end({ reason: 'prompt_input_exit', sessionId: 'the-next-session', resume: { id: 'the-next-session' } })
+  await clock.advance(120_000)
+  expect(watchers.started).toBe(2)
+})
+
+const THE_SENDER_IS_OFF = JSON.stringify({ ok: false, code: 'sender-off', reason: 'Nothing was sent: this session is not on the peer channel.' })
+
+test('a send that finds the session off the channel starts its watcher again at once and then delivers the message', async ($, on) => {
+  const clock = mock.clock(on)
+  const { watchers, runs, engineSends, channel } = await start($, on, { watcherEnds: [{ code: 0 }], joinsWhenWatched: true, sent: [THE_SENDER_IS_OFF, '{"ok":true}'] })
+  await clock.settle()
+  // The first watcher has ended, which took the session off the channel. The next one would start two seconds from now.
+  Object.assign(channel, { isOn: false, cause: 'It has no presence there' })
+  expect(watchers.started).toBe(1)
+
+  const sent = await $.session.send(fromTheModel('agy-0f8e', 'Please review.'))
+
+  expect(sent).toEqual({ isDelivered: true })
+  expect(watchers.started).toBe(2)
+  // The mod waited for the session to be back on the channel, and only then sent the same message again, as the same sender.
+  const asked = runs.filter((run) => run.argv.includes('status') || run.argv.includes('send')).map((run) => (run.argv.includes('status') ? 'status' : 'send'))
+  expect(asked).toEqual(['send', 'status', 'send'])
+  expect(flagOf(runs.find((run) => run.argv.includes('status'))?.argv, '--wait-ms')).toBe('5000')
+  const sends = runs.filter((run) => run.argv.includes('send'))
+  expect(sends.map((send) => [flagOf(send.argv, '--from-id'), send.stdin])).toEqual([
+    ['this-session', 'Please review.'],
+    ['this-session', 'Please review.'],
+  ])
+  expect(engineSends).toEqual([])
+})
+
+test('a send that finds the session off the channel while its watcher is still ending is followed by the next watcher the moment that one has ended', async ($, on) => {
+  const clock = mock.clock(on)
+  let theWatcherEnds = (): void => {}
+  const itsEnd = new Promise<void>((resolve) => {
+    theWatcherEnds = resolve
+  })
+  const { watchers, channel } = await start($, on, { watcherEnds: [{ code: 0, after: itsEnd }], joinsWhenWatched: true, sent: [THE_SENDER_IS_OFF, '{"ok":true}'] })
+  await clock.settle()
+  // A signal has told the watcher to end. It has taken the session off the channel and has not exited yet.
+  Object.assign(channel, { isOn: false, cause: 'It has no presence there' })
+
+  const sending = $.session.send(fromTheModel('agy-0f8e', 'Please review.'))
+  await clock.settle()
+  expect(watchers.started).toBe(1)
+
+  theWatcherEnds()
+  // No wait of the clock's stands between that end and the next watcher: the clock is not moved here.
+  expect(await sending).toEqual({ isDelivered: true })
+  expect(watchers.started).toBe(2)
+})
+
+test('a send from a session that cannot get back on the channel answers the cause and what mends it, and asks nobody to pass the message on', async ($, on) => {
+  const clock = mock.clock(on)
+  const needsARuntime = { code: 127, stderr: 'The peer channel needs bun (https://bun.sh) or Node 22.18 or newer on the PATH.\n' }
+  const { runs } = await start($, on, {
+    watcherEnds: Array.from({ length: 4 }, () => needsARuntime),
+    channel: { isOn: false, cause: 'It has no presence there: the process that kept it on the channel ended, or it never joined' },
+    sent: THE_SENDER_IS_OFF,
+  })
+  await clock.settle()
+
+  const sent = await $.session.send(fromTheModel('agy-0f8e', 'Please review.'))
+
+  expect(sent.isDelivered).toBe(false)
+  const reason = sent.reason ?? ''
+  expect(reason).toContain('This session is off the peer channel')
+  expect(reason).toContain('It has no presence there')
+  expect(reason).toContain('exit code 127')
+  expect(reason).toContain('needs bun')
+  expect(reason).toContain('/reload-plugins')
+  expect(reason).toContain('do not ask a peer to pass a message on')
+  // The message was not sent a second time while the session was still off the channel.
+  expect(runs.filter((run) => run.argv.includes('send')).length).toBe(1)
+})
+
+test('ListAgents puts a session that is off the channel back on before it lists anybody as reachable', async ($, on) => {
+  on('tool.call', { tool: 'ListAgents' }, () => ({ result: { listing: 'Peer sessions (0):' } }))
+  const clock = mock.clock(on)
+  const { watchers, channel } = await start($, on, { watcherEnds: [{ code: 0 }], joinsWhenWatched: true })
+  await clock.settle()
+  // The first watcher has ended, which took the session off the channel.
+  Object.assign(channel, { isOn: false, cause: 'It has no presence there' })
+
+  const listed = await $.tool.call({ tool: 'ListAgents' })
+
+  expect(watchers.started).toBe(2)
+  expect(listed.context?.join('\n')).toContain('agy-0f8e')
+  expect(listed.context?.join('\n')).toContain('reachable now')
+})
+
+test('ListAgents shows a session that stays off the channel nobody as reachable, and says why and what mends it', async ($, on) => {
+  on('tool.call', { tool: 'ListAgents' }, () => ({ result: { listing: 'Peer sessions (0):' } }))
+  const clock = mock.clock(on)
+  await start($, on, { watcherEnds: Array.from({ length: 4 }, () => ({ code: 127, stderr: 'no runtime\n' })), channel: { isOn: false, cause: 'It has no presence there' } })
+  await clock.settle()
+
+  const listed = await $.tool.call({ tool: 'ListAgents' })
+
+  const note = listed.context?.join('\n') ?? ''
+  expect(note).toContain('This session is off the peer channel')
+  expect(note).toContain('It has no presence there')
+  expect(note).toContain('/reload-plugins')
+  expect(note).toContain('1 session of another harness is on the peer channel')
+  expect(note).not.toContain('reachable now')
+  expect(note).not.toContain('agy-0f8e')
+  // The engine's own listing of Claude Code sessions stands as it was.
+  expect(listed.result).toEqual({ listing: 'Peer sessions (0):' })
 })
