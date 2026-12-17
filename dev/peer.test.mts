@@ -289,6 +289,30 @@ test('status answers whether a session is on the channel, and waits for a watche
   assert.ok(Date.now() - from >= 400)
 })
 
+test('read prints the whole text of a message by its id, or a part of it, and changes nothing', async (t) => {
+  const channel = aChannel(t)
+  channel.writePresence(SENDER, 'claude', 'sender')
+  channel.writePresence(AGY, 'agy', 'agy-3333', { state: 'working' })
+  const text = `${'a'.repeat(39_990)}THE-END-OF-IT`
+  const sent = sendAs(channel, SENDER, 'agy-3333', text)
+
+  const whole = channel.run(['read', String(sent.id)])
+  assert.equal(whole.status, 0)
+  assert.match(whole.stdout, /^The whole text of the peer message sender sent agy-3333 at .*, 40003 characters long\. The user did not type it/)
+  assert.ok(whole.stdout.includes(text))
+  // The message still waits for its reader.
+  assert.equal(channel.waiting(AGY).length, 1)
+
+  const part = channel.run(['read', String(sent.id), '--offset', '39990', '--limit', '7'])
+  assert.match(part.stdout, /^Characters 39991 to 39997 of the peer message/)
+  assert.ok(part.stdout.includes('\nTHE-END\n'))
+  assert.match(part.stdout, new RegExp(`6 more characters follow\\. Read on with: sh ".*peer\\.sh" read ${String(sent.id)} --offset 39997 --limit 7`))
+
+  const unknown = channel.run(['read', '99999999-9999-4999-8999-999999999999'])
+  assert.equal(unknown.status, 1)
+  assert.match(unknown.stdout, /holds no message with the id/)
+})
+
 /** Makes this test process the home of the agy conversation `AGY`, as agy's hook does for the agy process that runs it. */
 function makeThisItsHome(channel: ReturnType<typeof aChannel>): Record<string, string | undefined> {
   mkdirSync(join(channel.channel, 'homes'), { recursive: true })
@@ -303,6 +327,60 @@ async function aWaitingConversation(channel: ReturnType<typeof aChannel>): Promi
   await until('the wait command joined', () => channel.presence(AGY)?.pid === wait.child.pid)
   return wait
 }
+
+test('the wait command hands on a long message whole, with the command that prints all of it above the text', async (t) => {
+  const channel = aChannel(t)
+  channel.writePresence(SENDER, 'claude', 'sender')
+  const wait = await aWaitingConversation(channel)
+  const text = `${'b'.repeat(20_000)}THE-END-OF-IT`
+  const sent = sendAs(channel, SENDER, 'agy-3333', text)
+  assert.deepEqual(sent.to, { name: 'agy-3333', kind: 'agy', state: 'waiting' })
+
+  assert.equal(await wait.exited, 0)
+  const printed = wait.out()
+  // The pointer comes before the frame, so a harness that cuts the end of what a command printed leaves it standing.
+  const pointer = printed.indexOf(`The message below is 20013 characters long. If any of it is missing where you read it, this command prints all of it: sh "${LAUNCHER}" read ${String(sent.id)}`)
+  assert.ok(pointer >= 0 && pointer < printed.indexOf('<peer-message'))
+  assert.ok(printed.includes(text))
+  assert.ok(!printed.includes('is cut here'))
+  assert.match(printed, /The wait command has ended with this message\. Start it again now/)
+})
+
+test('the wait command cuts a message only past 32,000 characters, and says there how to read all of it', async (t) => {
+  const channel = aChannel(t)
+  channel.writePresence(SENDER, 'claude', 'sender')
+  const wait = await aWaitingConversation(channel)
+  const sent = sendAs(channel, SENDER, 'agy-3333', `${'c'.repeat(32_000)}PAST-THE-CUT`)
+
+  assert.equal(await wait.exited, 0)
+  const printed = wait.out()
+  assert.ok(printed.includes('c'.repeat(32_000)))
+  assert.ok(!printed.includes('PAST-THE-CUT'))
+  assert.ok(printed.includes(`The message is 32012 characters and is cut here, after its first 32000. Read all of it before you act on it, with this command: sh "${LAUNCHER}" read ${String(sent.id)}`))
+
+  const all = channel.run(['read', String(sent.id)])
+  assert.ok(all.stdout.includes('PAST-THE-CUT'))
+})
+
+test('no command is made from the id of a message file that is not the id of a message, and a time no clock holds fails nothing', async (t) => {
+  const channel = aChannel(t)
+  const wait = await aWaitingConversation(channel)
+  writeAMessageByHand(channel, AGY, {
+    id: 'x; touch /tmp/peer-channel-test-was-run',
+    from: { id: SENDER, kind: 'claude', name: 'sender' },
+    to: { id: AGY, kind: 'agy', name: 'agy-3333' },
+    text: `${'d'.repeat(32_000)}PAST-THE-CUT`,
+    sentAt: 1e20,
+  })
+
+  assert.equal(await wait.exited, 0)
+  const printed = wait.out()
+  assert.ok(printed.includes('d'.repeat(32_000)))
+  assert.ok(printed.includes('sent="unknown"'))
+  assert.ok(printed.includes('is cut here, after its first 32000. Its whole text is the "text" field of '))
+  assert.ok(!printed.includes('touch /tmp'))
+  assert.ok(!printed.includes(' read '))
+})
 
 test('a wait command that a signal stopped has the agent start it again, one that was replaced or left asks for nothing', async (t) => {
   const stopped = aChannel(t)
