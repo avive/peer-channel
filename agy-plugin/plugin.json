@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "peer-channel",
   "displayName": "Peer Channel",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Puts an agy conversation on the peer channel of this machine, where it, Claude Code sessions and Codex sessions send each other plain-text messages. Join with /peers.",
   "author": {
     "name": "Aviv Eyal"
