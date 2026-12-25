@@ -1,5 +1,9 @@
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
+import { PROGRAM_TIMEOUT_MS, agyHalf, channelsFolder, codexsFolder, isKind, isPeer, isRecord, othersOnTheChannel, parsed, peer } from './channel'
+import type { Kind, Peer } from './channel'
+import { addThePeersPane, offerThePeersPane } from './peers-pane'
+
 /**
  * peer-channel: an Antigravity (agy) conversation or a Codex session as a peer of this Claude Code
  * session.
@@ -21,7 +25,8 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
  *   copy of the channel's program beside it and a SessionStart hook in Codex's hooks file, are
  *   installed with no command of the user's: once for each version of this mod, when a session
  *   starts. `/peer-channel` installs them again by hand. With both installed, an agy conversation
- *   and a Codex session join the channel by themselves.
+ *   and a Codex session join the channel by themselves;
+ * - `/peers-pane` opens a pane beside the chat with every session on the channel, in `peers-pane.tsx`.
  *
  * All the channel's rules (who is on it, the message files, the bound on an exchange) are in
  * `peer.mts`, which agy's side and Codex's side run too. This module only connects it to the engine.
@@ -31,7 +36,6 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 const NAME_ON_ANOTHER_HARNESS = /^(agy|codex)(-[0-9a-f]{4})?$/
 /** The shape of a session's id on every harness, and of a message's id on the channel. Only a send addressed by an id has the channel asked whose id it is. */
 const SESSION_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
-const SEND_TIMEOUT_MS = 10_000
 const INSTALL_TIMEOUT_MS = 60_000
 /** The command that installs agy's half and Codex's half again, by hand. */
 const INSTALL_COMMAND = 'peer-channel'
@@ -74,25 +78,11 @@ const A_LONG_MESSAGE_CHARS = 10_000
 const NOT_TAKEN_IS_SAID_AFTER_MS = 3 * 60_000
 const NOT_TAKEN_IS_SAID_EVERY_MS = 10 * 60_000
 
-type Kind = 'claude' | 'agy' | 'codex'
-
-const isKind = (value: unknown): value is Kind => value === 'claude' || value === 'agy' || value === 'codex'
-
 /** What a session of each kind is called in a text the model reads. */
 const KINDS: Record<Kind, { noun: string; sender: string }> = {
   claude: { noun: 'Claude Code session', sender: 'a session on this machine that works for the same user' },
   agy: { noun: 'Antigravity (agy) conversation', sender: 'an Antigravity (agy) conversation on this machine, which runs another model for the same user' },
   codex: { noun: 'Codex session', sender: 'a Codex session on this machine, which runs another model for the same user' },
-}
-
-interface Peer {
-  id: string
-  kind: Kind
-  name: string
-  cwd: string
-  state: 'waiting' | 'working'
-  /** What this session's messages to the peer stand at, in the channel's own words, when it has sent it any. */
-  carriedInWords?: string
 }
 
 interface ArrivedMessage {
@@ -109,19 +99,6 @@ interface Standing {
   cause?: string
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null
-
-function isPeer(value: unknown): value is Peer {
-  return (
-    isRecord(value) &&
-    typeof value.id === 'string' &&
-    isKind(value.kind) &&
-    typeof value.name === 'string' &&
-    typeof value.cwd === 'string' &&
-    (value.state === 'waiting' || value.state === 'working')
-  )
-}
-
 function isArrivedMessage(value: unknown): value is ArrivedMessage {
   return (
     isRecord(value) &&
@@ -133,27 +110,6 @@ function isArrivedMessage(value: unknown): value is ArrivedMessage {
   )
 }
 
-function parsed(text: string): unknown {
-  try {
-    return JSON.parse(text)
-  } catch {
-    return undefined
-  }
-}
-
-/** The folder of this mod that agy installs as its plugin. */
-const agyHalf = ($: EngineInterface): string => `${$.plugin.root}/agy-plugin`
-
-/** How the channel's program is started: through its launcher, which picks the runtime the machine has. */
-const peer = ($: EngineInterface): readonly string[] => ['sh', `${agyHalf($)}/peer.sh`]
-
-/** The agy conversations and Codex sessions on the channel now, or none when the channel's program cannot be asked. */
-async function othersOnTheChannel($: EngineInterface): Promise<Peer[]> {
-  const listed = await $.process.run([...peer($), 'list'], { timeoutMs: SEND_TIMEOUT_MS }).catch(() => undefined)
-  const peers = listed?.exitCode === 0 ? parsed(listed.stdout) : undefined
-  return Array.isArray(peers) ? peers.filter(isPeer).filter((peer) => peer.kind !== 'claude') : []
-}
-
 const standingFrom = (value: unknown): Standing =>
   isRecord(value) && value.isOn === true ? { isOn: true } : { isOn: false, ...(isRecord(value) && typeof value.cause === 'string' ? { cause: value.cause } : {}) }
 
@@ -163,7 +119,7 @@ const standingFrom = (value: unknown): Standing =>
  * A text when the channel's program cannot be asked: why.
  */
 async function theChannelFor($: EngineInterface, id: string): Promise<{ self: Standing; others: Peer[] } | string> {
-  const listed = await $.process.run([...peer($), 'list', '--as', id], { timeoutMs: SEND_TIMEOUT_MS }).catch((error: unknown) => String(error))
+  const listed = await $.process.run([...peer($), 'list', '--as', id], { timeoutMs: PROGRAM_TIMEOUT_MS }).catch((error: unknown) => String(error))
   if (typeof listed === 'string') return listed
   const answer = listed.exitCode === 0 ? parsed(listed.stdout) : undefined
   if (!isRecord(answer) || !Array.isArray(answer.peers)) return (listed.stderr.trim() || listed.stdout.trim() || `it exited with ${listed.exitCode}`).slice(0, 300)
@@ -173,7 +129,7 @@ async function theChannelFor($: EngineInterface, id: string): Promise<{ self: St
 
 /** Whether the session `id` is on the channel, waiting up to `waitMs` for a watcher that was just started to put it there. Nothing when the channel's program cannot be asked. */
 async function standingOnTheChannel($: EngineInterface, id: string, waitMs = 0): Promise<Standing | undefined> {
-  const asked = await $.process.run([...peer($), 'status', '--id', id, ...(waitMs > 0 ? ['--wait-ms', String(waitMs)] : [])], { timeoutMs: SEND_TIMEOUT_MS + waitMs }).catch(() => undefined)
+  const asked = await $.process.run([...peer($), 'status', '--id', id, ...(waitMs > 0 ? ['--wait-ms', String(waitMs)] : [])], { timeoutMs: PROGRAM_TIMEOUT_MS + waitMs }).catch(() => undefined)
   const answer = asked?.exitCode === 0 ? parsed(asked.stdout) : undefined
   return isRecord(answer) && typeof answer.isOn === 'boolean' ? standingFrom(answer) : undefined
 }
@@ -191,17 +147,6 @@ async function installAgysHalf($: EngineInterface): Promise<Installed> {
   if (typeof ran === 'string') return { isInstalled: false, text: `agy could not be run (${ran}). With agy installed, run: agy plugin install ${folder}` }
   if (ran.exitCode !== 0) return { isInstalled: false, text: `agy refused the install (exit ${ran.exitCode}): ${(ran.stderr.trim() || ran.stdout.trim()).slice(0, 400)}` }
   return { isInstalled: true, text: "agy's half of the peer channel is installed. Start agy again in any open agy tab. A conversation joins by itself at its first prompt." }
-}
-
-/**
- * Codex's own folder: the one `CODEX_HOME` names, else `.codex` under the user's home folder. The
- * channel's program finds Codex's files the same way.
- */
-async function codexsFolder($: EngineInterface): Promise<string | undefined> {
-  const named = await $.env.get('CODEX_HOME')
-  if (named !== undefined && named !== '') return named
-  const home = await $.env.get('HOME')
-  return home === undefined ? undefined : `${home}/.codex`
 }
 
 /** The command of Codex's SessionStart hook: Codex's own copy of the program, which puts the session on the channel. */
@@ -226,14 +171,6 @@ async function addCodexsHook($: EngineInterface, codex: string): Promise<boolean
   const own = { matcher: CODEX_SESSION_STARTS, hooks: [{ type: 'command', command, timeout: CODEX_HOOK_TIMEOUT_S }] }
   await $.fs.write(path, `${JSON.stringify({ ...file, hooks: { ...hooks, SessionStart: [...atSessionStart, own] } }, null, 2)}\n`)
   return true
-}
-
-/** The channel's folder, as the channel's program finds it: the one `PEER_CHANNEL_DIR` names, else `.peer-channel` under the user's home folder. */
-async function channelsFolder($: EngineInterface): Promise<string | undefined> {
-  const named = await $.env.get('PEER_CHANNEL_DIR')
-  if (named !== undefined && named !== '') return named
-  const home = await $.env.get('HOME')
-  return home === undefined ? undefined : `${home}/.peer-channel`
 }
 
 /** One `writable_roots` array of strings on one line: its opening, the strings in it, and its closing with any comment after it. */
@@ -670,7 +607,7 @@ type Answer =
 
 /** Has the channel's program put a message from this session in a recipient's inbox. */
 async function putOnTheChannel($: EngineInterface, id: string, to: string, text: string): Promise<Answer> {
-  const ran = await $.process.run([...peer($), 'send', '--from-id', id, '--to', to], { stdin: text, timeoutMs: SEND_TIMEOUT_MS })
+  const ran = await $.process.run([...peer($), 'send', '--from-id', id, '--to', to], { stdin: text, timeoutMs: PROGRAM_TIMEOUT_MS })
   const sent = ran.exitCode === 0 ? parsed(ran.stdout) : undefined
   if (isRecord(sent) && sent.ok === true) {
     const recipient = isRecord(sent.to) && typeof sent.to.name === 'string' && typeof sent.to.state === 'string' ? { name: sent.to.name, state: sent.to.state } : undefined
@@ -712,6 +649,8 @@ export const register: Register = (on) => {
   /** This copy's hold on the session's place on the channel, set once the session has started. */
   let stay: Stay | undefined
 
+  addThePeersPane(on, () => stay?.id)
+
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     // A run with nobody at the prompt (claude -p, the SDK) ends with its one turn, so a peer's
@@ -735,6 +674,7 @@ export const register: Register = (on) => {
     )
     // Registered last: a name another plugin took throws, and a hook that throws runs no further.
     await $.command.register({ name: INSTALL_COMMAND, description: "Installs agy's half of the peer channel (its plugin) and Codex's half (its skill and hook) again. Both are installed by themselves once for each version of this mod." })
+    await offerThePeersPane($, own.id)
     return started
   })
 

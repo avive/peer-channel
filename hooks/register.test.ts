@@ -48,7 +48,7 @@ type WatcherEnd = { code: number | null; signal?: string; stderr?: string; after
  * Codex fail when asked to read its config. `installedVersions` is what the mod's store holds: the version whose half was
  * installed for each harness, by default this version for both, so a session's start installs
  * nothing. Records every run of a program, every send that reached the engine, how many
- * watchers started, what was logged and every file written, and resolves `piecesWereTaken` once the
+ * watchers started, what was logged, every command offered and every file written, and resolves `piecesWereTaken` once the
  * mod has taken every piece.
  */
 const start = async (
@@ -73,6 +73,7 @@ const start = async (
   const runs: Run[] = []
   const engineSends: string[] = []
   const logged: string[] = []
+  const offered: string[] = []
   const written: { path: string; text: string }[] = []
   const watchers = { started: 0, waitingForAStart: [] as (() => void)[] }
   let thePiecesWereTaken = (): void => {}
@@ -80,7 +81,10 @@ const start = async (
     thePiecesWereTaken = resolve
   })
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  on('command.register', (_$, e) => {
+    offered.push(e.name)
+    return { value: { command: e.name } }
+  })
   on('env.get', (_$, e) => ({ value: e.name === 'HOME' ? HOME : undefined }))
   const store = new Map(Object.entries(installedVersions))
   on('store.get', (_$, e) => ({ value: store.get(e.key) }))
@@ -146,7 +150,7 @@ const start = async (
   })
   await $.session.start({ cwd: '/work/api', surface: isInteractive ? 'terminal' : null, isInteractive })
 
-  return { runs, engineSends, logged, written, watchers, piecesWereTaken, store, channel }
+  return { runs, engineSends, logged, offered, written, watchers, piecesWereTaken, store, channel }
 }
 
 test('a SendMessage to agy or to a Codex session goes into the channel, and the engine is not asked to deliver it', async ($, on) => {
@@ -737,4 +741,24 @@ test('the model is told once in a while, in a note, that a recipient has not tak
   await $.session.send(fromTheModel('agy-0f8e', 'four'))
   await clock.settle()
   expect(notes().length).toBe(2)
+})
+
+test('a session offers /peers-pane, and asks who is on the channel every five seconds only while the pane is open', async ($, on) => {
+  const clock = mock.clock(on)
+  let panes: { id: string }[] = []
+  on('ui.panes', () => ({ value: panes }) as never)
+  on('fs.list', () => ({ value: [] }))
+  const { runs, offered } = await start($, on)
+  const looks = (): number => runs.filter(({ argv }) => argv.at(-1) === 'list').length
+  await clock.settle()
+  expect(offered).toEqual(['peer-channel', 'peers-pane'])
+
+  await clock.advance(20_000)
+  expect(looks()).toBe(0)
+  panes = [{ id: 'peers-pane' }]
+  await clock.advance(10_000)
+  expect(looks()).toBe(2)
+  panes = []
+  await clock.advance(10_000)
+  expect(looks()).toBe(2)
 })

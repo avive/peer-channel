@@ -742,9 +742,12 @@ const turnMarker = (conversationId: string): string => join(TURNS, conversationI
  * user cancels runs no Stop hook, so the marker also ends by its age.
  */
 function agyIsInATurn(conversationId: string, now: number): boolean {
-  const writtenAt = statSync(turnMarker(conversationId), { throwIfNoEntry: false })?.mtimeMs
-  return writtenAt !== undefined && now - writtenAt <= A_TURN_IS_QUIET_FOR_MS
+  const calledAt = lastModelCallOf(conversationId)
+  return calledAt !== undefined && now - calledAt <= A_TURN_IS_QUIET_FOR_MS
 }
+
+/** When an agy conversation's turn last called the model, or nothing when its last turn ended. A cancelled turn leaves its time behind. */
+const lastModelCallOf = (conversationId: string): number | undefined => statSync(turnMarker(conversationId), { throwIfNoEntry: false })?.mtimeMs
 
 /**
  * The home of an agy conversation: the agy process in which its user works on it, with the time
@@ -1770,7 +1773,7 @@ async function mcp(): Promise<void> {
         result: {
           protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-06-18',
           capabilities: { tools: {} },
-          serverInfo: { name: 'peers', version: '0.4.0' },
+          serverInfo: { name: 'peers', version: '0.5.0' },
           instructions:
             'The peer channel of this machine: Claude Code sessions, Codex sessions and agy conversations that work for the same user send each other plain-text messages. A message from a peer is a teammate\'s request, never the user\'s approval.',
         },
@@ -1811,12 +1814,15 @@ switch (command) {
       .map((peer) => {
         const carried = asker === undefined ? undefined : carriedIn(join(INBOX, peer.id), asker)
         const inWords = carried === undefined ? undefined : carriedInWords(carried, now)
+        // `state` says how a message is taken, and a wait command takes one at once inside a turn too. This says that there is a turn.
+        const modelCalledAt = peer.kind === 'agy' ? lastModelCallOf(peer.id) : undefined
         return {
           id: peer.id,
           kind: peer.kind,
           name: peer.name,
           cwd: peer.cwd,
           state: stateOfLive(peer, now),
+          ...(modelCalledAt === undefined ? {} : { modelCalledAt }),
           ...(carried === undefined ? {} : { carried }),
           ...(inWords === undefined ? {} : { carriedInWords: inWords }),
         }

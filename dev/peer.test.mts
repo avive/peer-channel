@@ -434,6 +434,21 @@ test('an agy tab keeps its name on the channel and its waiting messages when its
   assert.equal(channel.waiting(AFTER_THE_CLEAR).length, 1)
 })
 
+test('a listing says when an agy conversation inside a turn last called the model, also while its wait command runs, and not once the turn ended', async (t) => {
+  const channel = aChannel(t)
+  const listed = (): Record<string, unknown> | undefined => (JSON.parse(channel.run(['list']).stdout) as Record<string, unknown>[]).find((peer) => peer.id === AGY)
+  const agy = ['--agy', String(process.pid)]
+  const before = Date.now()
+  channel.run(['agy-before', ...agy], { stdin: JSON.stringify({ conversationId: AGY, cwd: '/work', invocationNum: 0, initialNumSteps: 1, lastUserInput: 'start' }) })
+  channel.writePresence(AGY, 'agy', 'agy-3333') // as its wait command writes it
+  assert.equal(listed()?.state, 'waiting')
+  assert.ok(Number(listed()?.modelCalledAt) >= before - 1_000)
+
+  channel.run(['agy-stop', ...agy], { stdin: JSON.stringify({ conversationId: AGY, terminationReason: 'NO_TOOL_CALL' }) })
+  assert.equal(listed()?.state, 'waiting')
+  assert.equal(listed()?.modelCalledAt, undefined)
+})
+
 test('a cleared conversation whose wait ended long ago has no process signalled in its name', async (t) => {
   const channel = aChannel(t)
   const AFTER_THE_CLEAR = '44444444-4444-4444-8444-444444444444'

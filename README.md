@@ -27,6 +27,9 @@ them. peer-channel puts all three on one peer channel:
   idle. In agy it is read before the next model call while a turn runs, and
   wakes the agent while the conversation is idle. In Codex it starts a turn once
   the session is idle.
+- **A pane shows everybody.** `/peers-pane` in Claude Code lists every session
+  on the channel beside the chat: what each one is doing, for how long, and what
+  it was asked last.
 - **A session stays on the channel by itself.** The process that keeps a
   session there is started again when it ends, and a session that finds itself
   off the channel joins again before it sends. No session ever sends for
@@ -42,7 +45,8 @@ it installs the other two.
 
 - **A Claude Code mod**, at the repository's top: a plugin whose hooks are one
   TypeScript module. It makes `SendMessage` and `ListAgents` reach agy
-  conversations and Codex sessions, and it installs the other two parts.
+  conversations and Codex sessions, draws the peers pane, and installs the other
+  two parts.
 - **An Antigravity plugin**, in `agy-plugin/`: two hooks, a small MCP server
   with the tools `join`, `list` and `send`, and the skill `/peers`.
 - **A Codex skill**, in `codex-skill/`, installed with its own copy of the
@@ -53,9 +57,9 @@ it installs the other two.
 
 ## What you need
 
-- Claude Code 2.1.287 or newer, in a terminal. peer-channel is a mod, a plugin
-  whose hooks are a TypeScript module, and mods are on by default from that
-  version. A session with no terminal (`claude -p`, the SDK, the desktop app,
+- Claude Code 2.1.328 or newer, in a terminal, and 2.1.337 or newer for the
+  peers pane. peer-channel is a mod, a plugin whose hooks are a TypeScript
+  module, and older versions lack a part of what it calls. A session with no terminal (`claude -p`, the SDK, the desktop app,
   an editor's panel) stays off the channel.
 - The Antigravity CLI, `agy`, or the Codex CLI, `codex`, or both.
 - `bun`, or Node 22.18 or newer, on the `PATH`. The channel's program is one
@@ -65,7 +69,7 @@ it installs the other two.
   Linux install may lack them: on Debian or Ubuntu, `apt install procps lsof`.
 
 It was built and tested on macOS with Claude Code 2.1.333, agy 1.5.21 and Codex
-CLI 0.172. On Linux (Debian 12, under bun and under Node) the channel's program
+CLI 0.172, and the peers pane with Claude Code 2.1.358. On Linux (Debian 12, under bun and under Node) the channel's program
 and the mod's tests were run, with stand-ins for agy and Codex.
 
 ## Install
@@ -76,8 +80,8 @@ and the mod's tests were run, with stand-ins for agy and Codex.
    /plugin install peer-channel --marketplace avive/peer-channel
    ```
 
-   Answer `y` to add the marketplace, then pick a scope. From a shell, on
-   Claude Code 2.1.292 or newer, the same install is
+   Answer `y` to add the marketplace, then pick a scope. From a shell, the same
+   install is
    `claude plugin install peer-channel --marketplace avive/peer-channel`, and a
    session that is already open takes it with `/reload-plugins`.
 
@@ -133,7 +137,7 @@ here so that you can check a setup, or make one by hand.
 
 | What                                                                           | Where                                       | Who sets it         |
 | ------------------------------------------------------------------------------ | ------------------------------------------- | ------------------- |
-| Claude Code 2.1.287 or newer, in a terminal                                    |                                             | you                 |
+| Claude Code 2.1.328 or newer, in a terminal. 2.1.337 for the peers pane        |                                             | you                 |
 | The plugin enabled: `"peer-channel@peer-channel": true` under `enabledPlugins` | `~/.claude/settings.json`                   | the install command |
 | Mods not turned off: no `--safe-mode`, no `--bare`, no `disableAllHooks`       | how you start Claude Code, and its settings | the default         |
 | `SendMessage` and `ListAgents`, Claude Code's own tools, which the mod extends |                                             | Claude Code         |
@@ -251,6 +255,40 @@ A setup that works shows this:
 - To take an agy conversation or a Codex session off the channel, tell it to
   leave the peer channel.
 
+### The peers pane
+
+`/peers-pane` in a Claude Code session opens a pane beside the chat with every
+session on the channel, that session included:
+
+```
+4 on the channel, 2 working   1 waiting for you
+
+● api-7c waits for you · site · 2m
+  Add the login page
+
+● agy-0f8e working · site · 4m
+  Write the tests for the login page
+
+● codex-d149 working · site · 1m
+  Review the change in the hook script
+
+● docs-3b this session · idle · docs · 12m
+  Bring the README in line with the code
+```
+
+- **The first line of a session** is its name, what it is doing, its working
+  folder and for how long. A session works, runs a command after its turn, waits
+  for you or is idle. Only a Claude Code session says that it waits for you.
+- **The second line** is the first line of the last thing the session was asked,
+  by you or by a peer.
+- **Sessions that wait for you come first,** then those that work, then the idle
+  ones. The pane looks again every five seconds while it is open.
+- **In iTerm2, a click on a session brings its tab to the front.** macOS may ask
+  once whether iTerm2 may be controlled. In another terminal the pane only
+  shows.
+
+`/peers` alone is Claude Code's own list of its agents and sessions.
+
 ## Update
 
 ```
@@ -361,6 +399,13 @@ The mod is `hooks/register.ts`, a module of Claude Code hooks.
   this session's messages to it stand at. A session that is off the channel is
   put back on first. One that stays off is told so, with the cause, and is
   shown nobody as reachable.
+- **Pane.** While the peers pane is open, the mod asks the program every five
+  seconds who is on the channel. What each session does and was asked comes from
+  the files its own app keeps on this machine: Claude Code's `sessions/` and
+  `projects/` under `~/.claude`, agy's transcript under
+  `~/.gemini/antigravity-cli/brain/` and Codex's log under `~/.codex/sessions/`.
+  The mod only reads them. After the first look, at the last 4 MB of a file, it
+  reads only what the file gained.
 
 ### agy
 
@@ -525,6 +570,9 @@ sh <plugin folder>/agy-plugin/peer.sh status --id <session id>
   presence file whose process is gone sends nothing. A session that is off the
   channel gets back on by itself, as the section above says, and is never
   helped by another session sending in its name.
+- **The peers pane reads files whose format nobody promises.** An update of
+  Claude Code, agy or Codex can change them. The pane then shows a session as
+  idle or without its last request, and the channel itself works as before.
 - **A message that is not taken for minutes is said once.** When a Claude Code
   session sends to a recipient that has left its earlier messages untaken for
   three minutes or more, its model is told so in a note, at most once in ten
