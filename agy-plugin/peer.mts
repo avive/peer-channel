@@ -1356,13 +1356,19 @@ function ownCodexSession(): string | undefined {
  * this is true for longer than a tab shows it.
  */
 function codexHasItOpen(threadId: string): boolean {
-  return holdersOfTheLock(threadId).length > 0
+  // Codex keeps a lock on the file, and macOS's lockf answers 75 while another process has it. It asks
+  // about this one file. lsof goes through every process on the machine, and a single one that is stuck in
+  // the kernel stops lsof for good, so it is asked only when the lock says nothing.
+  const asked = spawnSync('/usr/bin/lockf', ['-k', '-n', '-s', '-t', '0', lockOf(threadId), 'true'], { stdio: 'ignore' })
+  return asked.status === 75 || holdersOfTheLock(threadId).length > 0
 }
+
+/** The file that Codex keeps locked while it has the session. */
+const lockOf = (threadId: string): string => join(process.env.CODEX_HOME ?? join(homedir(), '.codex'), 'thread-writer-locks', `${threadId}.lock`)
 
 /** The ids of the processes that hold a session's lock file open. */
 function holdersOfTheLock(threadId: string): number[] {
-  const lock = join(process.env.CODEX_HOME ?? join(homedir(), '.codex'), 'thread-writer-locks', `${threadId}.lock`)
-  const holders = spawnSync('lsof', ['-t', lock], { encoding: 'utf8' })
+  const holders = spawnSync('lsof', ['-t', lockOf(threadId)], { encoding: 'utf8' })
   if (typeof holders.stdout !== 'string') return []
   return holders.stdout.split('\n').map(Number).filter((pid) => Number.isInteger(pid) && pid > 0)
 }
