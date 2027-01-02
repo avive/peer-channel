@@ -41,6 +41,7 @@ export interface LogRead {
 export type LogReader = (lines: string, before: Asked | undefined) => Asked | undefined
 
 const A_REQUEST_CHARS = 200
+const A_NAME_CHARS = 28
 /** A Codex turn whose log has not grown for this long ended with no word of it, as when Codex was killed. */
 const A_TURN_IS_QUIET_FOR_MS = 30 * 60_000
 /** An agy turn that has not called the model for this long was cancelled, which agy tells no plugin. A tool call can take minutes. */
@@ -144,9 +145,17 @@ export const readCodexsLog: LogReader = (lines, before) => {
   return asked
 }
 
-/** The record Claude Code keeps of a peer. A /clear gives the session another id there while the channel keeps the first one, so the name finds it then. */
-export const recordOf = (peer: Pick<Peer, 'id' | 'name'>, records: readonly ClaudeRecord[]): ClaudeRecord | undefined =>
-  records.find((record) => record.sessionId === peer.id) ?? records.find((record) => record.name === peer.name)
+/**
+ * The record Claude Code keeps of a peer. Its process finds it: two sessions can have one name, and
+ * a /clear gives a session another id there while the channel keeps the first one. Where the
+ * channel names no process, as for a session whose watcher is of an older version, the id or the
+ * name finds it.
+ */
+export const recordOf = (peer: Pick<Peer, 'id' | 'name' | 'appPid'>, records: readonly ClaudeRecord[]): ClaudeRecord | undefined =>
+  records.find((record) => peer.appPid !== undefined && record.pid === peer.appPid) ?? records.find((record) => record.sessionId === peer.id) ?? records.find((record) => record.name === peer.name)
+
+/** A name as a row shows it. Claude Code may name a session with a whole sentence, which would push its state off the row. */
+export const shortName = (name: string): string => ([...name].length > A_NAME_CHARS ? `${[...name].slice(0, A_NAME_CHARS - 1).join('').trimEnd()}…` : name)
 
 type Doing = Pick<PeerRow, 'state' | 'since' | 'waitsFor'>
 
@@ -175,22 +184,39 @@ function doingOf(peer: Peer, record: ClaudeRecord | undefined, log: LogRead | un
 /** Who waits for the user comes first, then who works, then who is idle. */
 const RANK: Record<PeerRow['state'], number> = { 'waits for you': 0, working: 1, 'runs a command': 1, idle: 2 }
 
+const inTheirOrder = (rows: readonly PeerRow[]): PeerRow[] => [...rows].sort((a, b) => RANK[a.state] - RANK[b.state] || a.name.localeCompare(b.name))
+
+/** The rows with every session that has a card on the board shown as waiting for the user. Claude Code calls such a session busy. `since` holds the time of each one's oldest card, by the session's own id. */
+export const withTheirCards = (rows: readonly PeerRow[], since: ReadonlyMap<string, number>): PeerRow[] =>
+  inTheirOrder(
+    rows.map((row) => {
+      const askedAt = since.get(row.sessionId)
+      return askedAt === undefined ? row : { ...row, state: 'waits for you', waitsFor: '', hasCard: true, since: askedAt }
+    }),
+  )
+
 /** One row for each session on the channel. `logs` holds what was read of each session's log, by the session's id on the channel. */
 export function rowsOf(peers: readonly Peer[], records: readonly ClaudeRecord[], logs: ReadonlyMap<string, LogRead>, ownId: string | undefined, now: number): PeerRow[] {
-  return peers
-    .map((peer): PeerRow => {
+  return inTheirOrder(
+    peers.map((peer): PeerRow => {
       const log = logs.get(peer.id)
+      const record = peer.kind === 'claude' ? recordOf(peer, records) : undefined
+      const sessionId = record?.sessionId ?? peer.id
+      const isShared = peers.some((other) => other.id !== peer.id && other.name === peer.name)
       return {
         id: peer.id,
+        sessionId,
         kind: peer.kind,
-        name: oneLine(peer.name),
+        // The start of the id tells two sessions of one name apart, on their rows and on their cards.
+        name: isShared ? `${oneLine(peer.name)} (${peer.kind}-${sessionId.slice(0, 4)})` : oneLine(peer.name),
         folder: oneLine(peer.cwd.split('/').filter((part) => part !== '').at(-1) ?? ''),
         isThisSession: peer.id === ownId,
-        ...doingOf(peer, peer.kind === 'claude' ? recordOf(peer, records) : undefined, log, now),
+        ...doingOf(peer, record, log, now),
+        hasCard: false,
         asked: log?.asked?.text ?? '',
       }
-    })
-    .sort((a, b) => RANK[a.state] - RANK[b.state] || a.name.localeCompare(b.name))
+    }),
+  )
 }
 
 /** How long ago `since` was, in the largest whole unit, or nothing when it is not known. */

@@ -2,6 +2,7 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import { PROGRAM_TIMEOUT_MS, agyHalf, channelsFolder, codexsFolder, isKind, isPeer, isRecord, othersOnTheChannel, parsed, peer } from './channel'
 import type { Kind, Peer } from './channel'
+import { addTheCards, offerTheCards, sayWhetherTheCardsAreOn } from './cards'
 import { addThePeersPane, offerThePeersPane } from './peers-pane'
 
 /**
@@ -26,7 +27,10 @@ import { addThePeersPane, offerThePeersPane } from './peers-pane'
  *   installed with no command of the user's: once for each version of this mod, when a session
  *   starts. `/peer-channel` installs them again by hand. With both installed, an agy conversation
  *   and a Codex session join the channel by themselves;
- * - `/peers-pane` opens a pane beside the chat with every session on the channel, in `peers-pane.tsx`.
+ * - `/peers-pane` opens the peer board, a pane beside the chat with every session on the channel, in
+ *   `peers-pane.tsx`;
+ * - an agent asks the user to decide something on a card, which the user answers on the peer board,
+ *   in `cards.tsx`. The plugin's option `cards` turns the cards off.
  *
  * All the channel's rules (who is on it, the message files, the bound on an exchange) are in
  * `peer.mts`, which agy's side and Codex's side run too. This module only connects it to the engine.
@@ -42,8 +46,8 @@ const INSTALL_COMMAND = 'peer-channel'
 /** Where a user's skill named peers goes, and the file of the user's own hooks, each under Codex's own folder. */
 const CODEXS_COPY = 'skills/peers'
 const CODEX_HOOKS = 'hooks.json'
-/** The channel's launcher and program, which Codex's half carries beside its skill. */
-const CHANNEL_PROGRAM_FILES = ['peer.sh', 'peer.mts']
+/** The channel's launcher and program, which Codex's half carries beside its skill. The program comes last, since it imports the card reader. */
+const CHANNEL_PROGRAM_FILES = ['peer.sh', 'card.mts', 'peer.mts']
 /** Codex's own config file, under Codex's own folder, and the table in it that holds the folders its sandbox may write. */
 const CODEX_CONFIG = 'config.toml'
 const SANDBOX_TABLE = 'sandbox_workspace_write'
@@ -645,11 +649,13 @@ async function sayWhatIsNotTaken($: EngineInterface, sent: Extract<Answer, { ok:
   await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] }, ...(agentId === undefined ? {} : { agentId }) })
 }
 
-export const register: Register = (on) => {
+export const register: Register = (on, options) => {
   /** This copy's hold on the session's place on the channel, set once the session has started. */
   let stay: Stay | undefined
+  const hasCards = options.cards !== false
 
-  addThePeersPane(on, () => stay?.id)
+  addThePeersPane(on, () => stay?.id, hasCards)
+  if (hasCards) addTheCards(on)
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -665,6 +671,8 @@ export const register: Register = (on) => {
     own.startNow = () => keepWatching($, own)
     stay = own
     own.startNow()
+    // Said before agy's and Codex's halves are installed, so neither offers a card that no board would take.
+    await sayWhetherTheCardsAreOn($, hasCards).catch(() => undefined)
     void installOnceForThisVersion($).then(
       (lines) => {
         for (const line of lines) $.ui.log(line) // Claude Code puts the plugin's name in front
@@ -672,9 +680,10 @@ export const register: Register = (on) => {
       },
       () => undefined, // an install that failed is tried again when the next session starts
     )
+    if (hasCards) await offerTheCards($)
     // Registered last: a name another plugin took throws, and a hook that throws runs no further.
     await $.command.register({ name: INSTALL_COMMAND, description: "Installs agy's half of the peer channel (its plugin) and Codex's half (its skill and hook) again. Both are installed by themselves once for each version of this mod." })
-    await offerThePeersPane($, own.id)
+    await offerThePeersPane($, own.id, hasCards)
     return started
   })
 

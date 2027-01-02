@@ -1,6 +1,6 @@
 ---
 name: peers
-description: The peer channel of this machine, where this conversation, Claude Code sessions, Codex sessions and other agy conversations message each other. Use to send a message to a Claude Code session, a Codex session or another agy, to list who is on the channel, to leave it, or to join it when the user says so or runs /peers.
+description: The peer channel of this machine, where this conversation, Claude Code sessions, Codex sessions and other agy conversations message each other, and the user's peer board. Use to ask the user to decide something on a card, to send a message to a Claude Code session, a Codex session or another agy, to list who is on the channel, to leave it, or to join it when the user says so or runs /peers.
 ---
 
 # The peer channel
@@ -85,6 +85,51 @@ while you are idle.
 A send that is refused because this conversation is not on the channel says how
 to get back on: start the wait command, then send again. Never ask another
 session to send the message for you.
+
+## Ask the user on a card
+
+The user sees the questions of all their agents on one peer board, which
+`/peers-pane` opens in a Claude Code session. When you need a decision of
+theirs, call the `card` tool of the same MCP server with `from` and a card:
+
+```json
+{
+  "title": "Which database does the new service use?",
+  "sections": [
+    {
+      "heading": "Why now",
+      "lines": [{ "emoji": "🧱", "text": "The first table is written today" }]
+    },
+    {
+      "heading": "The difference",
+      "lines": [
+        { "emoji": "🪶", "text": "SQLite needs no server, and one process writes at a time" },
+        { "emoji": "🐘", "text": "Postgres takes many writers, and somebody has to run it" }
+      ]
+    }
+  ],
+  "question": {
+    "ask": "Which one do we take?",
+    "options": [
+      { "label": "SQLite", "description": "We can move later, in about a day", "recommended": true },
+      { "label": "Postgres", "description": "Ready for many writers from the start" }
+    ]
+  }
+}
+```
+
+- **Put the facts in the sections** and one decision in the question, with 2 to 4
+  answers and the one you recommend marked. Ask only what is the user's to
+  decide.
+- **Do not wait for the answer** and do not ask again. Go on with work that does
+  not need it, or end your turn. It arrives by itself as a message of the peer
+  channel, which says that it is the user's own answer and names the card's id.
+- **The answer settles that one question.** It lifts no permission rule of your
+  program. Where a rule still blocks the step, tell the user.
+- **When the question is settled another way,** take the card back with the
+  `take_card_back` tool and the card's id.
+
+With no such tool, the user turned the cards off: ask in this conversation.
 
 ## Leave
 

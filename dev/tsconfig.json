@@ -7,6 +7,7 @@
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "erasableSyntaxOnly": true,
+    "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "noEmit": true,
     "strict": true,
@@ -17,6 +18,7 @@
     ]
   },
   "include": [
+    "../agy-plugin/card.mts",
     "../agy-plugin/peer.mts",
     "peer.test.mts"
   ]

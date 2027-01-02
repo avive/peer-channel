@@ -2,26 +2,40 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, On, Timer } from 'claude-code'
 
 import type { PeerRow, PeersNow } from '../types'
+import { answersRows, factsRows } from './card-rows'
+import { cardsNow, drawTheCards, lookAtTheCards } from './cards'
 import { channelsFolder, claudesFolder, codexsFolder, everyoneOnTheChannel, isRecord, parsed } from './channel'
 import type { Peer } from './channel'
-import { PS_FOR_TERMINALS, ago, madeAt, readAgysLog, readClaudesLog, readCodexsLog, recordOf, rowsOf, terminalOf } from './peers-now'
+import { PS_FOR_TERMINALS, ago, madeAt, readAgysLog, readClaudesLog, readCodexsLog, recordOf, rowsOf, shortName, terminalOf, withTheirCards } from './peers-now'
 import type { Asked, ClaudeRecord, LogRead, LogReader } from './peers-now'
 
 /**
- * The pane of /peers-pane: every session on the peer channel beside the chat, with what each one is
- * doing and what it was asked last. It reads and never writes: who is on the channel comes from
- * the channel's program, and the rest from the files each session's own app keeps on this machine.
+ * The peer board, the pane that /peers-pane opens: every session on the peer channel beside the
+ * chat, with what each one is doing and what it was asked last, and under them the cards that wait
+ * for the user. Of the sessions it only reads: who is on the channel comes from the channel's
+ * program, and the rest from the files each session's own app keeps on this machine. The cards are
+ * drawn and answered in `cards.tsx`, and placed here.
  */
 
 /** The pane's id, and the command that opens it. Claude Code has a `/peers` of its own. */
 const PEERS_PANE = 'peers-pane'
 const REFRESH_MS = 5_000
+/** How often the cards are looked at while the board is on show. */
+const CARDS_LOOK_MS = 1_000
+/** The least rows in which a card can be read and answered. On a board with fewer it opens in its own session's tab. */
+const CARD_ROWS = 30
+/** The least rows that the part that scrolls is given. */
+const SCROLL_ROWS = 8
 /** How much of a log's end is read at the first look. One Codex turn can write over 2 MB, and its start has to be in what is read. */
 const A_LOGS_END_BYTES = 4_000_000
 
 const COLORS = { working: 'claude', 'runs a command': 'claude', 'waits for you': 'error', idle: 'success' } as const
 
-const peersNow = atom({ plugin: 'peer-channel', key: 'peersNow' } as const, { rows: [], failure: '' } as PeersNow, { shape: 'peers-1' })
+const peersNow = atom({ plugin: 'peer-channel', key: 'peersNow' } as const, { rows: [], failure: '' } as PeersNow, { shape: 'peers-2' })
+
+/** The rows of the pane's body at its last drawing, and the card that was open at the last look. */
+let bodyRows = 0
+let cardUp: string | undefined
 
 /** How far each log was read, by its path, and what it said last. */
 const logs = new Map<string, { readTo: number; asked: Asked | undefined }>()
@@ -111,15 +125,42 @@ async function refresh($: EngineInterface, ownId: string | undefined): Promise<v
 }
 
 let looksAgain: Timer | undefined
+let looksAtTheCards: Timer | undefined
+let isLookingAtTheCards = false
+
+/** Takes the cards while the board is on show, high enough to read one, and shows each new one from its top. */
+async function keepTheCards($: EngineInterface): Promise<void> {
+  const isOnShow = (await $.ui.panes()).some((pane) => pane.id === PEERS_PANE && pane.isPlaced && pane.isShown)
+  if (!isOnShow || bodyRows < CARD_ROWS) return
+  await lookAtTheCards($)
+  const { up } = await cardsNow($)
+  if (up !== undefined && up.id !== cardUp) await $.ui.scroll({ in: PEERS_PANE, to: 'start' })
+  cardUp = up?.id
+}
 
 /** Keeps the pane current while it is open, and registers the command that opens it. */
-export async function offerThePeersPane($: EngineInterface, ownId: string): Promise<void> {
+export async function offerThePeersPane($: EngineInterface, ownId: string, hasCards: boolean): Promise<void> {
   looksAgain?.cancel() // a session's start can be heard twice in one copy of the mod
+  looksAtTheCards?.cancel()
+  if (hasCards) {
+    looksAtTheCards = $.clock.every(CARDS_LOOK_MS, async () => {
+      if (isLookingAtTheCards) return
+      isLookingAtTheCards = true
+      try {
+        await keepTheCards($)
+      } finally {
+        isLookingAtTheCards = false
+      }
+    })
+  }
   looksAgain = $.clock.every(REFRESH_MS, async () => {
     const isOpen = (await $.ui.panes()).some((pane) => pane.id === PEERS_PANE)
     if (isOpen) await refresh($, ownId)
   })
-  await $.command.register({ name: 'peers-pane', description: 'Shows every session on the peer channel in a pane beside the chat: what each one is doing and what it was asked last.' })
+  await $.command.register({
+    name: 'peers-pane',
+    description: `Opens the peer board beside the chat: every session on the peer channel, what each one is doing and what it was asked last${hasCards ? ', with the cards that wait for your answer' : ''}.`,
+  })
 }
 
 /** Selects the iTerm2 tab whose terminal is the first argument. */
@@ -159,25 +200,31 @@ async function goTo($: EngineInterface, row: PeerRow): Promise<void> {
   if (selected?.stdout.trim() !== 'found') $.ui.toast(`No iTerm2 tab was found for ${row.name}.`)
 }
 
-/** Adds the hooks of /peers-pane and its pane. `ownId` answers this session's id on the channel, once it has one. */
-export function addThePeersPane(on: On, ownId: () => string | undefined): void {
+/** Adds the hooks of /peers-pane and its pane. `ownId` answers this session's id on the channel, once it has one, and `hasCards` whether decision cards are on. */
+export function addThePeersPane(on: On, ownId: () => string | undefined, hasCards: boolean): void {
   on('command.run', { command: PEERS_PANE }, async ($) => {
     await refresh($, ownId())
     const { isPlaced } = await $.ui.open({ id: PEERS_PANE, title: 'Peers' })
-    return { text: isPlaced ? 'The peers pane is open.' : 'The peers pane is ready. Make the window wider to see it.' }
+    return { text: isPlaced ? 'The peer board is open.' : 'The peer board is ready. Make the window wider to see it.' }
   })
 
   on('ui.render', { component: 'Pane', requestId: PEERS_PANE }, async ($, e) => {
-    const { Box, Button, Text } = $.ui.resolve(e)
-    const { rows, failure } = await read($, peersNow)
+    const elements = $.ui.resolve(e)
+    const { Box, Button, Text } = elements
+    const { rows: everyRow, failure } = await read($, peersNow)
+    const { all, up } = hasCards ? await cardsNow($) : { all: [], up: undefined }
+    // The cards come oldest first, and a session may have several.
+    const askedSince = new Map(all.filter((one) => one.answer === null).reverse().map((one) => [one.from.id, one.askedAt]))
+    const rows = withTheirCards(everyRow, askedSince)
+    bodyRows = e.props.scroll.bodyRows
     const now = await $.clock.now()
     // Only iTerm2 is asked for a tab: naming it to macOS on a machine without it opens a dialog.
     const canGoTo = e.surface === 'terminal' && (await $.env.get('TERM_PROGRAM')) === 'iTerm.app'
     const waiting = rows.filter((row) => row.state === 'waits for you').length
     const working = rows.filter((row) => row.state === 'working' || row.state === 'runs a command').length
 
-    return (
-      <Box flexDirection="column" gap={1}>
+    const top = (
+      <Box flexDirection="column">
         {failure === '' && (
           <Box flexDirection="row" gap={2}>
             <Text bold>
@@ -191,14 +238,23 @@ export function addThePeersPane(on: On, ownId: () => string | undefined): void {
           </Box>
         )}
         {failure !== '' && <Text color="error">{failure}</Text>}
+        {hasCards && bodyRows < CARD_ROWS && (
+          <Text dimColor wrap="wrap">
+            Cards need {CARD_ROWS} rows here, and there are {bodyRows}. Until then a Claude Code session asks in its own tab, and a card of agy or Codex waits.
+          </Text>
+        )}
+      </Box>
+    )
+    const sessions = (
+      <Box flexDirection="column" gap={1}>
         {failure === '' && rows.length === 0 && <Text dimColor>No session is on the peer channel.</Text>}
         {rows.map((row) => {
-          const details = [row.isThisSession ? 'this session' : '', row.waitsFor === '' ? row.state : `${row.state}: ${row.waitsFor}`, row.folder, ago(row.since, now)]
+          const details = [row.isThisSession ? 'this session' : '', row.hasCard ? 'has a card for you' : row.waitsFor === '' ? row.state : `${row.state}: ${row.waitsFor}`, row.folder, ago(row.since, now)]
           const drawn = (
             <Box flexDirection="column">
               <Box flexDirection="row" gap={1}>
                 <Text color={COLORS[row.state]}>●</Text>
-                <Text bold>{row.name}</Text>
+                <Text bold>{shortName(row.name)}</Text>
                 <Text dimColor={row.state !== 'waits for you'} color={row.state === 'waits for you' ? 'error' : undefined} wrap="truncate-end">
                   {details.filter((detail) => detail !== '').join(' · ')}
                 </Text>
@@ -214,6 +270,47 @@ export function addThePeersPane(on: On, ownId: () => string | undefined): void {
             <Box key={row.id}>{drawn}</Box>
           )
         })}
+      </Box>
+    )
+    if (all.length === 0) {
+      return (
+        <Box flexDirection="column" gap={1}>
+          {top}
+          {sessions}
+        </Box>
+      )
+    }
+
+    const { list, facts, answers } = await drawTheCards($, elements, e.props.isFocused, ownId())
+    // The line at the top and the empty one under it are not the cards' to use.
+    const room = bodyRows - 2 - answersRows(all, up, e.props.bodyColumns) - SCROLL_ROWS
+    const isTall = up !== undefined && factsRows(up.card, e.props.bodyColumns) > room
+    // The engine keeps the keyboard's ring at a place among the pane's buttons. The answers are
+    // therefore the first buttons of the tree, drawn at the bottom: a session or a card more above
+    // them doesn't move the ring to another answer.
+    return isTall ? (
+      // The facts scroll, with the sessions after them, so that the answers stay in view. With no
+      // room for that either, the whole pane scrolls.
+      <Box flexDirection="column-reverse">
+        {answers}
+        <Box flexDirection="column" gap={1} {...(room >= 0 ? { overflowY: 'scroll' as const } : {})}>
+          {facts}
+          {sessions}
+        </Box>
+        {list}
+        <Box marginBottom={1}>{top}</Box>
+      </Box>
+    ) : (
+      <Box flexDirection="column-reverse">
+        {answers}
+        {facts}
+        <Box flexDirection="column" marginTop={1}>
+          {list}
+        </Box>
+        <Box flexDirection="column" overflowY="scroll">
+          {sessions}
+        </Box>
+        <Box marginBottom={1}>{top}</Box>
       </Box>
     )
   })

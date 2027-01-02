@@ -26,6 +26,8 @@ const CODEX_HOME = `${HOME}/.codex`
 const CODEX_SKILL = 'Run: sh "{{launcher}}" codex-join'
 const CODEX_HOOKS = `${CODEX_HOME}/hooks.json`
 const CODEX_CONFIG = `${CODEX_HOME}/config.toml`
+/** The file that says to the channel's program that the cards are off. */
+const CARDS_OFF = `${HOME}/.peer-channel/cards-off`
 /** The channel's folder as a line of Codex's config names it. */
 const THE_CHANNELS_FOLDER = `"${HOME}/.peer-channel"`
 /** The channel's hook as the mod writes it into that file. */
@@ -47,7 +49,7 @@ type WatcherEnd = { code: number | null; signal?: string; stderr?: string; after
  * `codexConfig` that of its config file, where the user has one, and `codexRefusesItsConfig` has
  * Codex fail when asked to read its config. `installedVersions` is what the mod's store holds: the version whose half was
  * installed for each harness, by default this version for both, so a session's start installs
- * nothing. Records every run of a program, every send that reached the engine, how many
+ * nothing. `cardsAreSaidOff` has the channel's folder say that the cards are off. Records every run of a program, every send that reached the engine, how many
  * watchers started, what was logged, every command offered and every file written, and resolves `piecesWereTaken` once the
  * mod has taken every piece.
  */
@@ -67,6 +69,7 @@ const start = async (
     codexHooks = undefined as string | undefined,
     codexConfig = undefined as string | undefined,
     codexRefusesItsConfig = false,
+    cardsAreSaidOff = false,
     installedVersions = { agy: VERSION, codex: VERSION } as Record<string, string>,
   } = {},
 ) => {
@@ -74,7 +77,9 @@ const start = async (
   const engineSends: string[] = []
   const logged: string[] = []
   const offered: string[] = []
+  const tools: string[] = []
   const written: { path: string; text: string }[] = []
+  const removed: string[] = []
   const watchers = { started: 0, waitingForAStart: [] as (() => void)[] }
   let thePiecesWereTaken = (): void => {}
   const piecesWereTaken = new Promise<void>((resolve) => {
@@ -85,6 +90,10 @@ const start = async (
     offered.push(e.name)
     return { value: { command: e.name } }
   })
+  on('tool.register', (_$, e) => {
+    tools.push(e.name)
+    return { value: { tool: `mcp__peer-channel__${e.name}` } }
+  })
   on('env.get', (_$, e) => ({ value: e.name === 'HOME' ? HOME : undefined }))
   const store = new Map(Object.entries(installedVersions))
   on('store.get', (_$, e) => ({ value: store.get(e.key) }))
@@ -92,7 +101,7 @@ const start = async (
     store.set(e.key, String(e.value))
     return { value: undefined }
   })
-  on('fs.exists', (_$, e) => ({ value: e.path === CODEX_HOOKS ? codexHooks !== undefined : e.path === CODEX_CONFIG ? codexConfig !== undefined : hasCodex }))
+  on('fs.exists', (_$, e) => ({ value: e.path === CARDS_OFF ? cardsAreSaidOff : e.path === CODEX_HOOKS ? codexHooks !== undefined : e.path === CODEX_CONFIG ? codexConfig !== undefined : hasCodex }))
   const read: Record<string, string> = { [CODEX_HOOKS]: codexHooks ?? '', [CODEX_CONFIG]: codexConfig ?? '' }
   const readByEnding: [string, string][] = [
     ['/codex-skill/SKILL.md', CODEX_SKILL],
@@ -103,6 +112,10 @@ const start = async (
   on('fs.read', (_$, e) => ({ value: read[e.path] ?? readByEnding.find(([ending]) => e.path.endsWith(ending))?.[1] ?? 'current' }))
   on('fs.write', (_$, e) => {
     written.push({ path: e.path, text: e.text })
+    return { value: undefined }
+  })
+  on('fs.remove', (_$, e) => {
+    removed.push(e.path)
     return { value: undefined }
   })
   on('session.id', () => ({ value: 'this-session' }))
@@ -150,7 +163,7 @@ const start = async (
   })
   await $.session.start({ cwd: '/work/api', surface: isInteractive ? 'terminal' : null, isInteractive })
 
-  return { runs, engineSends, logged, offered, written, watchers, piecesWereTaken, store, channel }
+  return { runs, engineSends, logged, offered, tools, written, removed, watchers, piecesWereTaken, store, channel }
 }
 
 test('a SendMessage to agy or to a Codex session goes into the channel, and the engine is not asked to deliver it', async ($, on) => {
@@ -366,6 +379,7 @@ test("/peer-channel writes Codex's half where Codex reads it: the skill, and bes
   expect(written.filter((file) => file.path !== CODEX_HOOKS && file.path !== CODEX_CONFIG)).toEqual([
     { path: `${codexsCopy}/SKILL.md`, text: `Run: sh "${codexsCopy}/peer.sh" codex-join` },
     { path: `${codexsCopy}/peer.sh`, text: 'current' },
+    { path: `${codexsCopy}/card.mts`, text: 'current' },
     { path: `${codexsCopy}/peer.mts`, text: 'current' },
   ])
 })
@@ -761,4 +775,27 @@ test('a session offers /peers-pane, and asks who is on the channel every five se
   panes = []
   await clock.advance(10_000)
   expect(looks()).toBe(2)
+})
+
+test('a session offers the card tool, and a folder that said the cards are off says so no more', async ($, on) => {
+  const { tools, written, removed } = await start($, on, { cardsAreSaidOff: true })
+  expect(tools).toEqual(['card_show'])
+  expect(removed).toEqual([CARDS_OFF])
+  expect(written).toEqual([])
+})
+
+test("with the cards turned off a session offers no card tool, tells the channel's program, and looks for no card", { options: { cards: false } }, async ($, on) => {
+  const clock = mock.clock(on)
+  on('ui.panes', () => ({ value: [{ id: 'peers-pane', isPlaced: true, isShown: true }] }) as never)
+  const listed: string[] = []
+  on('fs.list', (_$, e) => {
+    listed.push(e.path)
+    return { value: [] }
+  })
+  const { tools, offered, written } = await start($, on)
+  await clock.advance(10_000)
+  expect(tools).toEqual([])
+  expect(offered).toEqual(['peer-channel', 'peers-pane'])
+  expect(written).toEqual([{ path: CARDS_OFF, text: '' }])
+  expect(listed.filter((path) => path.endsWith('/cards'))).toEqual([])
 })

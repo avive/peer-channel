@@ -3,7 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import type { Peer } from './channel'
-import { ago, readAgysLog, readClaudesLog, readCodexsLog, rowsOf, terminalOf } from './peers-now'
+import { ago, readAgysLog, readClaudesLog, readCodexsLog, rowsOf, shortName, terminalOf, withTheirCards } from './peers-now'
 import type { Asked } from './peers-now'
 
 const NOW = Date.parse('2026-12-25T10:00:00Z')
@@ -62,15 +62,43 @@ test("each session is shown with the state its own app reports, those that wait 
   expect(rows.map((row) => row.folder)).toEqual(Array(8).fill('site'))
 })
 
-test('two Claude Code sessions with one name are told apart by their ids', () => {
+test('two Claude Code sessions with one name are told apart by their ids, and on the board by the start of them', () => {
   const records = [
-    { sessionId: 'c1', name: 'api-7c', status: 'idle' },
-    { sessionId: 'c2', name: 'api-7c', status: 'busy' },
+    { sessionId: '1111aaaa', name: 'api-7c', status: 'idle' },
+    { sessionId: '2222bbbb', name: 'api-7c', status: 'busy' },
   ]
-  const rows = rowsOf([peer('c1', 'claude', 'api-7c'), peer('c2', 'claude', 'api-7c')], records, new Map(), undefined, NOW)
-  expect(rows.map((row) => [row.id, row.state])).toEqual([
-    ['c2', 'working'],
-    ['c1', 'idle'],
+  const rows = rowsOf([peer('1111aaaa', 'claude', 'api-7c'), peer('2222bbbb', 'claude', 'api-7c')], records, new Map(), undefined, NOW)
+  expect(rows.map((row) => [row.name, row.state])).toEqual([
+    ['api-7c (claude-2222)', 'working'],
+    ['api-7c (claude-1111)', 'idle'],
+  ])
+})
+
+test('after a /clear a Claude Code session is still found by its process, also when another one has its name', () => {
+  const records = [
+    { pid: 10, sessionId: '1111aaaa', name: 'api-7c', status: 'idle' },
+    { pid: 20, sessionId: '3333cccc', name: 'api-7c', status: 'busy' },
+  ]
+  const peers = [peer('1111aaaa', 'claude', 'api-7c', { appPid: 10 }), peer('2222bbbb', 'claude', 'api-7c', { appPid: 20 })]
+  const rows = rowsOf(peers, records, new Map(), undefined, NOW)
+  expect(rows.map((row) => [row.id, row.name, row.state])).toEqual([
+    ['2222bbbb', 'api-7c (claude-3333)', 'working'],
+    ['1111aaaa', 'api-7c (claude-1111)', 'idle'],
+  ])
+  // Its cards name it by the id it has now.
+  const withACard = withTheirCards(rows, new Map([['3333cccc', minutesAgo(2)]]))
+  expect(withACard.map((row) => [row.id, row.state, row.hasCard, ago(row.since, NOW)])).toEqual([
+    ['2222bbbb', 'waits for you', true, '2m'],
+    ['1111aaaa', 'idle', false, ''],
+  ])
+})
+
+test('a session with a card on the board comes first, whatever its app says of it', () => {
+  const rows = rowsOf([peer('c1', 'claude', 'api-7c'), peer('a1', 'agy', 'agy-0f8e')], [{ sessionId: 'c1', name: 'api-7c', status: 'busy' }], new Map(), undefined, NOW)
+  expect(rows.map((row) => row.name)).toEqual(['api-7c', 'agy-0f8e'])
+  expect(withTheirCards(rows, new Map([['a1', minutesAgo(1)]])).map((row) => [row.name, row.state])).toEqual([
+    ['agy-0f8e', 'waits for you'],
+    ['api-7c', 'working'],
   ])
 })
 
@@ -126,6 +154,11 @@ test("a Codex log gives the open turn and its request, read in parts, and not Co
   expect(open).toEqual({ text: 'Review the change', at, isOpen: true })
   expect(readCodexsLog('', open)).toEqual(open)
   expect(readCodexsLog(lines(event('task_complete')), open)).toEqual({ text: 'Review the change', at, isOpen: false })
+})
+
+test('a long name is cut on a row, so that the state after it stays in view', () => {
+  expect(shortName('api-7c')).toBe('api-7c')
+  expect(shortName('Session storage: SQLite or Postgres')).toBe('Session storage: SQLite or…')
 })
 
 test('no control character of a name or a request reaches the pane', () => {

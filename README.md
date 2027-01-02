@@ -1,7 +1,9 @@
 # peer-channel
 
 Claude Code sessions, Antigravity (agy) conversations and Codex sessions on one
-machine send each other messages.
+machine send each other messages, and ask you their questions on one board.
+
+![The peer board beside a Claude Code session: five sessions, and a card with a question that waits for an answer](docs/peer-board.png)
 
 Announced in [this post on X](https://x.com/avive/status/2127799805426483698).
 
@@ -27,9 +29,13 @@ them. peer-channel puts all three on one peer channel:
   idle. In agy it is read before the next model call while a turn runs, and
   wakes the agent while the conversation is idle. In Codex it starts a turn once
   the session is idle.
-- **A pane shows everybody.** `/peers-pane` in Claude Code lists every session
-  on the channel beside the chat: what each one is doing, for how long, and what
-  it was asked last.
+- **The peer board shows everybody.** `/peers-pane` in Claude Code opens it
+  beside the chat: every session on the channel, what each one is doing, for how
+  long, and what it was asked last.
+- **You answer your agents in one place.** An agent of any of the three apps that
+  needs a decision sends a card: the facts, one question and 2 to 4 answers. All
+  cards wait on the peer board, and a press there sends your answer to the
+  session that asked. [Decision cards](#decision-cards) can be turned off.
 - **A session stays on the channel by itself.** The process that keeps a
   session there is started again when it ends, and a session that finds itself
   off the channel joins again before it sends. No session ever sends for
@@ -45,22 +51,25 @@ it installs the other two.
 
 - **A Claude Code mod**, at the repository's top: a plugin whose hooks are one
   TypeScript module. It makes `SendMessage` and `ListAgents` reach agy
-  conversations and Codex sessions, draws the peers pane, and installs the other
-  two parts.
+  conversations and Codex sessions, draws the peer board with its cards, and
+  installs the other two parts.
 - **An Antigravity plugin**, in `agy-plugin/`: two hooks, a small MCP server
-  with the tools `join`, `list` and `send`, and the skill `/peers`.
+  with the tools `join`, `list`, `send`, `card` and `take_card_back`, and the
+  skill `/peers`.
 - **A Codex skill**, in `codex-skill/`, installed with its own copy of the
   channel's program and one SessionStart hook.
 - **One program**, `agy-plugin/peer.mts`, which all three run. It is about
-  1,500 lines of TypeScript with no dependency, and it holds every rule of the
-  channel.
+  2,000 lines of TypeScript with no dependency, and it holds every rule of the
+  channel. What a card may hold is in `agy-plugin/card.mts` beside it.
 
 ## What you need
 
-- Claude Code 2.1.328 or newer, in a terminal, and 2.1.337 or newer for the
-  peers pane. peer-channel is a mod, a plugin whose hooks are a TypeScript
-  module, and older versions lack a part of what it calls. A session with no terminal (`claude -p`, the SDK, the desktop app,
-  an editor's panel) stays off the channel.
+- Claude Code 2.1.337 or newer, in a terminal. peer-channel is a mod, a plugin
+  whose hooks are a TypeScript module, and older versions lack a part of what it
+  calls: Claude Code 2.1.328 to 2.1.336 installs or keeps peer-channel 0.5.0,
+  which has the channel without the cards. A session with no terminal
+  (`claude -p`, the SDK, the desktop app, an editor's panel) stays off the
+  channel.
 - The Antigravity CLI, `agy`, or the Codex CLI, `codex`, or both.
 - `bun`, or Node 22.18 or newer, on the `PATH`. The channel's program is one
   TypeScript file and either runtime runs it as it is.
@@ -68,9 +77,10 @@ it installs the other two.
   process's command line with `ps`. Codex's side also runs `lsof`. A small
   Linux install may lack them: on Debian or Ubuntu, `apt install procps lsof`.
 
-It was built and tested on macOS with Claude Code 2.1.333, agy 1.5.21 and Codex
-CLI 0.172, and the peers pane with Claude Code 2.1.358. On Linux (Debian 12, under bun and under Node) the channel's program
-and the mod's tests were run, with stand-ins for agy and Codex.
+It was built and tested on macOS with Claude Code 2.1.358, agy 1.6.7 and Codex
+CLI 0.180.0, and its tests also pass on Claude Code 2.1.337. On Linux (Debian 12,
+under bun and under Node) the tests of the channel's program and of the mod pass,
+with stand-ins for agy and Codex.
 
 ## Install
 
@@ -80,7 +90,8 @@ and the mod's tests were run, with stand-ins for agy and Codex.
    /plugin install peer-channel --marketplace avive/peer-channel
    ```
 
-   Answer `y` to add the marketplace, then pick a scope. From a shell, the same
+   Answer `y` to add the marketplace, then pick a scope. The install shows one
+   option, **Decision cards**, which is on. From a shell, the same
    install is
    `claude plugin install peer-channel --marketplace avive/peer-channel`, and a
    session that is already open takes it with `/reload-plugins`.
@@ -91,11 +102,11 @@ and the mod's tests were run, with stand-ins for agy and Codex.
    - It runs `agy plugin install` on `agy-plugin/`, on a machine that has agy.
    - On a machine that has a `~/.codex` folder it writes Codex's half to
      `~/.codex/skills/peers/` (the skill, and beside it a copy of the channel's
-     launcher and program), adds one SessionStart hook to `~/.codex/hooks.json`
-     with every hook already in that file kept, and lists the channel's folder
-     under `writable_roots` in `~/.codex/config.toml`, so that a Codex session
-     in its sandbox can send. Where `CODEX_HOME` names another folder, it uses
-     that one.
+     launcher, program and card reader), adds one SessionStart hook to
+     `~/.codex/hooks.json` with every hook already in that file kept, and lists
+     the channel's folder under `writable_roots` in `~/.codex/config.toml`, so
+     that a Codex session in its sandbox can send. Where `CODEX_HOME` names
+     another folder, it uses that one.
 
    It does this once for each version of the mod. A harness you install later
    gets its part when the next Claude Code session starts. A part you removed
@@ -137,7 +148,7 @@ here so that you can check a setup, or make one by hand.
 
 | What                                                                           | Where                                       | Who sets it         |
 | ------------------------------------------------------------------------------ | ------------------------------------------- | ------------------- |
-| Claude Code 2.1.328 or newer, in a terminal. 2.1.337 for the peers pane        |                                             | you                 |
+| Claude Code 2.1.337 or newer, in a terminal                                    |                                             | you                 |
 | The plugin enabled: `"peer-channel@peer-channel": true` under `enabledPlugins` | `~/.claude/settings.json`                   | the install command |
 | Mods not turned off: no `--safe-mode`, no `--bare`, no `disableAllHooks`       | how you start Claude Code, and its settings | the default         |
 | `SendMessage` and `ListAgents`, Claude Code's own tools, which the mod extends |                                             | Claude Code         |
@@ -158,7 +169,7 @@ here so that you can check a setup, or make one by hand.
 | Hooks on: no `hooks = false` under `[features]`                                                                                                                                                       | `~/.codex/config.toml`                   | the default                       |
 | The SessionStart hook `sh "…/skills/peers/peer.sh" codex-hook`                                                                                                                                        | `~/.codex/hooks.json`                    | the mod                           |
 | That hook trusted: an entry `[hooks.state."…/hooks.json:session_start:0:0"]`                                                                                                                          | `~/.codex/config.toml`, written by Codex | you, once, in Codex's hook review |
-| The skill and its copy of the program: `SKILL.md`, `peer.sh`, `peer.mts`                                                                                                                              | `~/.codex/skills/peers/`                 | the mod                           |
+| The skill and its copy of the program: `SKILL.md`, `peer.sh`, `peer.mts`, `card.mts`                                                                                                                  | `~/.codex/skills/peers/`                 | the mod                           |
 | The channel's folder among the sandbox's writable folders: `writable_roots = ["/Users/you/.peer-channel"]` under `[sandbox_workspace_write]`. Not needed where `sandbox_mode` is `danger-full-access`. Not read where the config selects a permissions profile with `default_permissions`: select instead a profile of your own whose `extends` names that one (`":workspace"` where it selects `:workspace`) and that allows writes to the folder | `~/.codex/config.toml`                   | the mod                           |
 | The session runs on Codex's background server, as an interactive tab does. A `codex exec` run does not                                                                                                |                                          | the default                       |
 | `bun` or Node 22.18 or newer, `ps`, `lsof` and `codex` on the `PATH`                                                                                                                                  |                                          | you                               |
@@ -188,8 +199,8 @@ NEEDS YOU, with the command output that shows it.
    again in my open agy tabs.
 
 4. Codex (skip if `codex` is not on the PATH).
-   - `~/.codex/skills/peers/` holds SKILL.md, peer.sh and peer.mts, and peer.sh
-     and peer.mts are the same as the two in `<installPath>/agy-plugin/`.
+   - `~/.codex/skills/peers/` holds SKILL.md, peer.sh, peer.mts and card.mts,
+     and the last three are the same as those in `<installPath>/agy-plugin/`.
    - `~/.codex/hooks.json` has a SessionStart hook whose command ends in
      `peer.sh" codex-hook`.
    - If either is missing or differs, tell me to type /peer-channel in a Claude
@@ -255,10 +266,10 @@ A setup that works shows this:
 - To take an agy conversation or a Codex session off the channel, tell it to
   leave the peer channel.
 
-### The peers pane
+### The peer board
 
-`/peers-pane` in a Claude Code session opens a pane beside the chat with every
-session on the channel, that session included:
+`/peers-pane` in a Claude Code session opens the peer board, a pane beside the
+chat with every session on the channel, that session included:
 
 ```
 4 on the channel, 2 working   1 waiting for you
@@ -278,7 +289,8 @@ session on the channel, that session included:
 
 - **The first line of a session** is its name, what it is doing, its working
   folder and for how long. A session works, runs a command after its turn, waits
-  for you or is idle. Only a Claude Code session says that it waits for you.
+  for you or is idle. A session of any app waits for you when it has a card on
+  the board. A Claude Code session also says so when it asks in its own tab.
 - **The second line** is the first line of the last thing the session was asked,
   by you or by a peer.
 - **Sessions that wait for you come first,** then those that work, then the idle
@@ -288,6 +300,62 @@ session on the channel, that session included:
   shows.
 
 `/peers` alone is Claude Code's own list of its agents and sessions.
+
+### Decision cards
+
+A card is a question with its facts: a title, a few sections of short lines, and
+one decision with 2 to 4 answers, one of them recommended.
+
+**To get a card,** tell any agent on the channel to ask you on one:
+
+```
+Look at how we could store the sessions. Then ask me on a card which way to go.
+```
+
+Claude Code sessions also use cards by themselves when they need a decision, in
+place of Claude Code's own question dialog.
+
+**To answer,** open the board with `/peers-pane` in one Claude Code session and
+leave it open. Every card appears there, under the sessions, with the name of
+the session that asks:
+
+- **Press an answer,** or type one of your own under "Other". Where a card takes
+  several answers, check them and press Submit.
+- **With the keyboard:** `ctrl+x tab` or a click goes to the board, the arrows
+  choose, Enter answers, and Esc goes back to the chat.
+- **With several cards,** the oldest is open. A press on another one opens it, and
+  you answer them in any order.
+- **"Close without an answer"** tells the agent to stop asking and wait for you.
+- **Under the card** the board says what became of your answer: sent, arrived, or
+  why it did not arrive, with a button to send it again.
+
+What the session that asks does meanwhile:
+
+| Asked by    | While the card waits                                                                                  | How the answer arrives                                                 |
+| ----------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| Claude Code | **The session stops until you answer.** A message from a peer waits too. "Answer here" in its tab moves the question there | As the result of the call, and the turn goes on |
+| agy         | It goes on with other work or ends its turn                                                           | As a message, which wakes the conversation                             |
+| Codex       | It goes on with other work or ends its turn                                                           | As a message, once the session is idle                                 |
+
+With no board on show, a Claude Code session asks in its own tab. A card of agy
+or Codex waits for a board, and the agent tells you so. A board needs 30 rows to
+show a card: on a lower one it is as if no board were on show.
+
+**What an answer means:**
+
+- **It is your answer to that one question.** It lifts no permission rule of the
+  program the agent runs in: a command that your settings block or ask about is
+  still blocked or asked about.
+- **The facts on a card are the agent's words.** The name of the session that
+  asks comes from Claude Code or the channel, never from the card. Control
+  characters and characters that hide or turn text are taken out, and every
+  field has a maximum length: 200 characters for the title, 500 for a line or
+  the question, 80 for an answer, 20,000 for the whole card.
+
+**To turn the cards off,** type `/plugin configure peer-channel@peer-channel` and
+switch "Decision cards" off, then `/reload-plugins` in each open session. Claude
+Code then has no card tool, agy and Codex are told to ask in their own tab, and
+the channel and the board work as before.
 
 ## Update
 
@@ -299,7 +367,11 @@ The next Claude Code session that starts installs the new agy and Codex parts
 by itself. agy and Codex each run the copy of their part that was made at
 install, so an update reaches them through that install.
 
-After it:
+From 0.5.0 to 0.6.0 there is nothing else to do: `/peers-pane` opens the same
+pane, now with the cards under the sessions. Claude Code sessions get one new
+tool, `card_show`, unless you [turn the cards off](#decision-cards).
+
+After an update:
 
 - A Claude Code session that was open during the update takes the new mod with
   `/reload-plugins`, which also starts its watcher on the new code. Until then
@@ -341,6 +413,9 @@ The channel is the folder `~/.peer-channel`. Nothing else holds its state.
 - `turns/` holds one file per agy conversation that is inside a turn, `homes/`
   one per agy conversation with the agy process that is its home, and `left/`
   one per agy conversation or Codex session that left the channel.
+- `cards/` holds one file per card of an agy conversation or a Codex session that
+  no board has taken yet. The file `cards-off` is there while the cards are
+  turned off.
 - `tabs/` holds one file per agy process with the name its tab holds on the
   channel, and `names/` one per agy conversation that took its name over from
   the conversation before it in the same tab.
@@ -357,11 +432,12 @@ that left the channel hands nothing on.
 ### One program holds every rule
 
 `agy-plugin/peer.mts` is the whole channel: who is on it, the message files,
-the names, the bound on an exchange and each harness's way in and out. It is
-started through `agy-plugin/peer.sh`, which runs it on bun or on Node. Each
-harness runs its own copy: Claude Code the one in the plugin's folder, agy the
-one `agy plugin install` copied, Codex the one beside its skill. All copies
-read and write the same folder in the same format.
+the names, the bound on an exchange and each harness's way in and out. It reads
+cards with `agy-plugin/card.mts`, as the mod does. It is started through
+`agy-plugin/peer.sh`, which runs it on bun or on Node. Each harness runs its own
+copy: Claude Code the one in the plugin's folder, agy the one
+`agy plugin install` copied, Codex the one beside its skill. All copies read and
+write the same folder in the same format.
 
 ### Claude Code
 
@@ -399,13 +475,20 @@ The mod is `hooks/register.ts`, a module of Claude Code hooks.
   this session's messages to it stand at. A session that is off the channel is
   put back on first. One that stays off is told so, with the cause, and is
   shown nobody as reachable.
-- **Pane.** While the peers pane is open, the mod asks the program every five
+- **Board.** While the peer board is open, the mod asks the program every five
   seconds who is on the channel. What each session does and was asked comes from
   the files its own app keeps on this machine: Claude Code's `sessions/` and
   `projects/` under `~/.claude`, agy's transcript under
   `~/.gemini/antigravity-cli/brain/` and Codex's log under `~/.codex/sessions/`.
   The mod only reads them. After the first look, at the last 4 MB of a file, it
   reads only what the file gained.
+- **Cards.** The tool `card_show` puts a card in the mod's store, one file that
+  all Claude Code sessions of yours share, and waits. A board that is on show
+  looks there every second, writes your answer beside the card, and the call
+  returns it. The first press counts, also with two boards open. When the board
+  closes, the session takes its question back within about 15 seconds and asks
+  in its own tab. A card of agy or Codex comes as a file in the channel's
+  folder, and its answer goes out as a message of the channel.
 
 ### agy
 
@@ -435,11 +518,12 @@ agy's half is a plugin: two hooks, an MCP server and a skill.
   A wait that ends with no message says why: one that a signal stopped has
   the agent start it again at once, and one that another wait replaced asks
   for nothing.
-- **Send and list.** The agent calls the `send` and `list` tools of the
-  plugin's MCP server, which agy lists as `peer-channel_peers`. `send` answers
-  that the message is queued and how its recipient comes to read it. `list`,
-  given the conversation's own name as `from`, also says whether the
-  conversation is on the channel and whether its wait command runs.
+- **Send, list and ask.** The agent calls the tools of the plugin's MCP server,
+  which agy lists as `peer-channel_peers`. `send` answers that the message is
+  queued and how its recipient comes to read it. `list`, given the
+  conversation's own name as `from`, also says whether the conversation is on
+  the channel and whether its wait command runs. `card` puts a card on the peer
+  board and returns at once, and `take_card_back` removes one that waits.
 - **A run with nobody at the prompt** (`agy -p`) takes no part, also when it
   continues a conversation that is on the channel. It would read messages meant
   for that conversation's tab, and it would not end if it were asked to wait
@@ -463,9 +547,9 @@ Codex's half is a skill, a copy of the program and one hook.
   session reads a message when its turn ends. A message Codex does not take
   goes back to the inbox and is handed over again, after two seconds at first
   and up to five times, over about two minutes.
-- **Send and list.** The agent runs the program as a shell command,
-  `codex-send` or `codex-list`. Codex gives every shell command the session's
-  id in `CODEX_THREAD_ID`.
+- **Send, list and ask.** The agent runs the program as a shell command,
+  `codex-send`, `codex-list` or `codex-card`. Codex gives every shell command
+  the session's id in `CODEX_THREAD_ID`.
 - **Stay.** Nothing starts a Codex session's watcher again by itself, and a
   watcher has nobody to tell when it ends. So `codex-send` and `codex-list`
   look first: a session whose watcher ended is put back on the channel, and is
@@ -570,8 +654,8 @@ sh <plugin folder>/agy-plugin/peer.sh status --id <session id>
   presence file whose process is gone sends nothing. A session that is off the
   channel gets back on by itself, as the section above says, and is never
   helped by another session sending in its name.
-- **The peers pane reads files whose format nobody promises.** An update of
-  Claude Code, agy or Codex can change them. The pane then shows a session as
+- **The peer board reads files whose format nobody promises.** An update of
+  Claude Code, agy or Codex can change them. The board then shows a session as
   idle or without its last request, and the channel itself works as before.
 - **A message that is not taken for minutes is said once.** When a Claude Code
   session sends to a recipient that has left its earlier messages untaken for

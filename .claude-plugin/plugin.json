@@ -1,11 +1,22 @@
 {
   "name": "peer-channel",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "author": {
     "name": "Aviv Eyal"
   },
-  "description": "Claude Code sessions, Antigravity (agy) conversations and Codex sessions on one machine send each other messages. SendMessage to agy or codex reaches it, its messages arrive here as a peer's, and ListAgents names it. /peers-pane shows every session on the channel, what it is doing and what it was asked last. /peer-channel installs agy's half, the plugin in agy-plugin/, and Codex's half, the skill in codex-skill/.",
+  "description": "Claude Code sessions, Antigravity (agy) conversations and Codex sessions on one machine send each other messages, and ask you on decision cards. SendMessage to agy or codex reaches it, its messages arrive here as a peer's, and ListAgents names it. /peers-pane opens the peer board: every session on the channel, what it is doing, what it was asked last, and the cards that wait for your answer. /peer-channel installs agy's half, the plugin in agy-plugin/, and Codex's half, the skill in codex-skill/.",
   "types": "./types/index.d.ts",
+  "engines": {
+    "claude-code": ">=2.1.337"
+  },
+  "userConfig": {
+    "cards": {
+      "type": "boolean",
+      "title": "Decision cards",
+      "description": "Agents ask you to decide on cards, which you answer on the peer board or in their own tab. Off: no card tool, and the channel and the board work without cards.",
+      "default": true
+    }
+  },
   "license": "MIT",
   "repository": "https://github.com/avive/peer-channel",
   "keywords": [
@@ -14,6 +25,8 @@
     "agy",
     "peers",
     "messages",
-    "multi-agent"
+    "multi-agent",
+    "decision-cards",
+    "board"
   ]
 }

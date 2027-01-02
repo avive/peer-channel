@@ -20,6 +20,8 @@ export interface Peer {
   kind: Kind
   name: string
   cwd: string
+  /** The Claude Code process of the session, where the channel knows it. */
+  appPid?: number
   /** How a message to it is taken: `waiting` at once, `working` inside its turn. It does not say whether the session is idle. */
   state: 'waiting' | 'working'
   /** When the turn an agy conversation is in last called the model. Nothing when it is in no turn. */
