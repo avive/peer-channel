@@ -306,7 +306,7 @@ more, and above the prompt everywhere else:
 ### Decision cards
 
 A card is a question with its facts: a title, a few sections of short lines, and
-one decision with 2 to 4 answers, one of them recommended.
+one decision with 2 to 4 answers. The agent may mark one as recommended.
 
 **To get a card,** tell any agent on the channel to ask you on one:
 
@@ -327,9 +327,11 @@ the session that asks:
   choose, Enter answers, and Esc goes back to the chat.
 - **With several cards,** the oldest is open. A press on another one opens it, and
   you answer them in any order.
-- **"Close without an answer"** tells the agent to stop asking and wait for you.
+- **"Close without an answer"** tells the agent not to ask that again. A Claude
+  Code session then waits for your next message. agy and Codex go on with what
+  does not need the answer.
 - **Under the card** the board says what became of your answer: sent, arrived, or
-  why it did not arrive, with a button to send it again.
+  why it did not arrive. An answer to agy or Codex can be sent again there.
 
 What the session that asks does meanwhile:
 
@@ -351,9 +353,9 @@ says so. Make the window taller then, or type `/tui fullscreen`.
   still blocked or asked about.
 - **The facts on a card are the agent's words.** The name of the session that
   asks comes from Claude Code or the channel, never from the card. Control
-  characters and characters that hide or turn text are taken out, and every
-  field has a maximum length: 200 characters for the title, 500 for a line or
-  the question, 80 for an answer, 20,000 for the whole card.
+  characters and characters that hide or turn text are taken out, or the card is
+  refused. Every field has a maximum length: 200 characters for the title, 500
+  for a line or the question, 80 for an answer, 20,000 for the whole card.
 
 **To turn the cards off,** type `/plugin configure peer-channel@peer-channel` and
 switch "Decision cards" off, then `/reload-plugins` in each open session. Claude

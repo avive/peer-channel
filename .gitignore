@@ -1,4 +1,4 @@
-node_modules/
+node_modules
 .DS_Store
 *.log
 # The engine's types, which Claude Code writes when it first loads the mod.
