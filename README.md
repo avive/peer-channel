@@ -29,9 +29,9 @@ them. peer-channel puts all three on one peer channel:
   idle. In agy it is read before the next model call while a turn runs, and
   wakes the agent while the conversation is idle. In Codex it starts a turn once
   the session is idle.
-- **The peer board shows everybody.** `/peers-pane` in Claude Code opens it
-  beside the chat: every session on the channel, what each one is doing, for how
-  long, and what it was asked last.
+- **The peer board shows everybody.** `/peers-pane` in Claude Code opens it:
+  every session on the channel, what each one is doing, for how long, and what
+  it was asked last.
 - **You answer your agents in one place.** An agent of any of the three apps that
   needs a decision sends a card: the facts, one question and 2 to 4 answers. All
   cards wait on the peer board, and a press there sends your answer to the
@@ -90,9 +90,9 @@ with stand-ins for agy and Codex.
    /plugin install peer-channel --marketplace avive/peer-channel
    ```
 
-   Answer `y` to add the marketplace, then pick a scope. The install shows one
-   option, **Decision cards**, which is on. From a shell, the same
-   install is
+   Answer `y` to add the marketplace, then pick a scope. The
+   [decision cards](#decision-cards) are on from the start. From a shell, the
+   same install is
    `claude plugin install peer-channel --marketplace avive/peer-channel`, and a
    session that is already open takes it with `/reload-plugins`.
 
@@ -268,8 +268,10 @@ A setup that works shows this:
 
 ### The peer board
 
-`/peers-pane` in a Claude Code session opens the peer board, a pane beside the
-chat with every session on the channel, that session included:
+`/peers-pane` in a Claude Code session opens the peer board, a pane with every
+session on the channel, that session included. It stands beside the chat in
+Claude Code's full-screen view (`/tui fullscreen`) in a window of 110 columns or
+more, and above the prompt everywhere else:
 
 ```
 4 on the channel, 2 working   1 waiting for you
@@ -339,7 +341,8 @@ What the session that asks does meanwhile:
 
 With no board on show, a Claude Code session asks in its own tab. A card of agy
 or Codex waits for a board, and the agent tells you so. A board needs 30 rows to
-show a card: on a lower one it is as if no board were on show.
+show a card: on a lower one it is as if no board were on show, and the board
+says so. Make the window taller then, or type `/tui fullscreen`.
 
 **What an answer means:**
 

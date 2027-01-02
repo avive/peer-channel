@@ -193,7 +193,7 @@ const PANE = {
 } as const
 
 /** A machine with one session of each harness on the channel, and what each one's app keeps of it. Records every file read and every program run. */
-function machine(on: On, { terminal = 'iTerm.app', isOnTheChannel = true, programFails = false } = {}): { ran: (readonly string[])[]; reads: { path: string; offset: number | undefined }[]; toasts: string[]; files: Record<string, string> } {
+function machine(on: On, { terminal = 'iTerm.app', isOnTheChannel = true, programFails = false } = {}): { ran: (readonly string[])[]; reads: { path: string; offset: number | undefined }[]; toasts: string[]; files: Record<string, string>; opened: (number | undefined)[] } {
   const files: Record<string, string> = {
     [`${HOME}/.claude/sessions/12.json`]: JSON.stringify({ pid: 12, sessionId: 'c1', cwd: '/work/my site', name: 'api-7c', status: 'busy', statusUpdatedAt: minutesAgo(3) }),
     [`${HOME}/.claude/projects/-work-my-site/c1.jsonl`]: lines({ type: 'user', timestamp: AT, origin: { kind: 'human' }, message: { content: 'Fix the login page' } }),
@@ -204,6 +204,8 @@ function machine(on: On, { terminal = 'iTerm.app', isOnTheChannel = true, progra
   const ran: (readonly string[])[] = []
   const reads: { path: string; offset: number | undefined }[] = []
   const toasts: string[] = []
+  /** The rows each opening of a pane asked for. */
+  const opened: (number | undefined)[] = []
   on('clock.now', () => ({ value: NOW }))
   on('env.get', (_$, e) => ({ value: ({ HOME, TERM_PROGRAM: terminal } as Record<string, string>)[e.name] }))
   on('fs.stat', (_$, e) => {
@@ -222,14 +224,17 @@ function machine(on: On, { terminal = 'iTerm.app', isOnTheChannel = true, progra
     toasts.push(e.text)
     return { value: undefined }
   })
-  on('ui.open', () => ({ value: { isPlaced: true as const } }))
+  on('ui.open', (_$, e) => {
+    opened.push(e.rows)
+    return { value: { isPlaced: true as const } }
+  })
   on('process.run', (_$, e) => {
     ran.push(e.argv)
     const peers = isOnTheChannel ? [peer('c1', 'claude', 'api-7c'), peer('a1', 'agy', 'agy-0f8e', { modelCalledAt: minutesAgo(0) }), peer(CODEX_ID, 'codex', 'codex-8010')] : []
     const stdout = e.argv[0] === 'ps' ? PS : e.argv[0] === 'osascript' ? 'found\n' : JSON.stringify(peers)
     return { value: { exitCode: programFails ? 127 : 0, stdout: programFails ? '' : stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  return { ran, reads, toasts, files }
+  return { ran, reads, toasts, files, opened }
 }
 
 const openThePane = ($: Engine) => $.command.run({ command: 'peers-pane', args: '' } as never)
@@ -244,6 +249,12 @@ test('/peers-pane opens the pane, which draws every session with its state and w
     }
     await ui.unmount()
   }
+})
+
+test('the board asks for the rows a card needs, which a pane above the prompt does not get by itself', async ($, on) => {
+  const { opened } = machine(on)
+  await openThePane($)
+  expect(opened).toEqual([30])
 })
 
 test('a second look reads only what a log gained, and a line still being written is read again when it is whole', async ($, on) => {

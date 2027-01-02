@@ -730,7 +730,8 @@ test("ListAgents says for each peer whether it has taken this session's messages
   expect(note).not.toContain('api-7c') // a Claude Code session is the engine's own to list
 })
 
-test('the model is told once in a while, in a note, that a recipient has not taken earlier messages for minutes', async ($, on) => {
+// Without the cards, whose look every second would run 600 times in the ten minutes.
+test('the model is told once in a while, in a note, that a recipient has not taken earlier messages for minutes', { options: { cards: false } }, async ($, on) => {
   const session = mock.session(on)
   const clock = mock.clock(on, { now: 1_000_000 })
   const notTaken = JSON.stringify({ ok: true, to: { name: 'agy-0f8e', kind: 'agy', state: 'working' }, earlier: { waiting: 2 }, earlierWaitedMs: 4 * 60_000 })

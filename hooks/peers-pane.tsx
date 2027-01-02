@@ -202,10 +202,12 @@ async function goTo($: EngineInterface, row: PeerRow): Promise<void> {
 
 /** Adds the hooks of /peers-pane and its pane. `ownId` answers this session's id on the channel, once it has one, and `hasCards` whether decision cards are on. */
 export function addThePeersPane(on: On, ownId: () => string | undefined, hasCards: boolean): void {
-  on('command.run', { command: PEERS_PANE }, async ($) => {
+  on('command.run', { command: PEERS_PANE }, async ($, e) => {
     await refresh($, ownId())
-    const { isPlaced } = await $.ui.open({ id: PEERS_PANE, title: 'Peers' })
-    return { text: isPlaced ? 'The peer board is open.' : 'The peer board is ready. Make the window wider to see it.' }
+    // Above the prompt a pane gets a third of the window, too little for a card, unless it asks for more.
+    const { isPlaced } = await $.ui.open({ id: PEERS_PANE, title: 'Peers', ...(hasCards ? { rows: CARD_ROWS } : {}) })
+    if (!isPlaced) return { text: 'The peer board is ready. Make the window wider to see it.' }
+    return { text: `The peer board is open.${e.presentation?.isFullscreen === false ? ' /tui fullscreen puts it beside the chat.' : ''}` }
   })
 
   on('ui.render', { component: 'Pane', requestId: PEERS_PANE }, async ($, e) => {
@@ -240,7 +242,7 @@ export function addThePeersPane(on: On, ownId: () => string | undefined, hasCard
         {failure !== '' && <Text color="error">{failure}</Text>}
         {hasCards && bodyRows < CARD_ROWS && (
           <Text dimColor wrap="wrap">
-            Cards need {CARD_ROWS} rows here, and there are {bodyRows}. Until then a Claude Code session asks in its own tab, and a card of agy or Codex waits.
+            Cards need {CARD_ROWS} rows here, and there are {bodyRows}. Make the window taller, or type /tui fullscreen. Until then a Claude Code session asks in its own tab, and a card of agy or Codex waits.
           </Text>
         )}
       </Box>
