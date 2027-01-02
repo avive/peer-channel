@@ -40,6 +40,8 @@ import { fileURLToPath } from 'node:url'
 
 import { CARD_FIELDS, QUESTION_FIELDS, readCard } from './card.mts'
 
+/** The version of the plugin that this program is a part of. */
+const VERSION = '0.6.0'
 const WIRE_VERSION = 1
 const ROOT = process.env.PEER_CHANNEL_DIR ?? join(homedir(), '.peer-channel')
 const SESSIONS = join(ROOT, 'sessions')
@@ -117,6 +119,8 @@ interface Presence {
   pid: number
   /** The Claude Code process of the session, where one is known: a /clear changes the session's id, and two sessions can have one name. */
   appPid?: number
+  /** The version of this program that the watcher of a Codex session runs: an update replaces the program, and not a watcher that is running. */
+  version?: string
   state: State
   updatedAt: number
 }
@@ -727,9 +731,11 @@ function inheritTabIdentity(
   writeAgyName(newId, name)
   removeAgyName(oldId)
 
-  // Retire the cleared conversation so its old wait exits cleanly and never collides on `name`.
+  // Retire the cleared conversation so its old wait exits cleanly and never collides on `name`. Its
+  // file names the conversation that took its place, by which a board finds who gets the answer to
+  // a card that the cleared one sent.
   mkdirSync(LEFT, { recursive: true })
-  writeFileSync(join(LEFT, oldId), '')
+  writeFileSync(join(LEFT, oldId), newId)
   const oldHome = readHome(oldId)
   if (oldHome !== undefined) {
     writeHome(oldId, { pid: 0, startedAt: '', inputDigest: oldHome.inputDigest })
@@ -1066,6 +1072,21 @@ function printedFor(reader: Kind, message: Message, file: string, howToAnswer: s
   ].join('\n')
 }
 
+/**
+ * Tells the peer boards that the answer to a card has reached its session: the app has the message
+ * now. That a message left the inbox does not say so, since a reader takes it out before it hands
+ * it on, and puts it back when that fails. A note that can't be written costs the user a line on
+ * the board, and never the delivery.
+ */
+function sayTheAnswerArrived(reader: PeerRef, message: Message): void {
+  if (typeof message.answersCard !== 'string' || !A_MESSAGE_ID.test(message.answersCard)) return
+  try {
+    leaveForTheBoards(reader, { arrived: message.answersCard })
+  } catch (error) {
+    console.error(`peer: the boards were not told that an answer arrived (${String(error)})`)
+  }
+}
+
 /** The file of the message with this id, taken or still waiting, in whichever inbox holds it. */
 function fileOfMessage(messageId: string): string | undefined {
   if (!existsSync(INBOX)) return undefined
@@ -1202,6 +1223,7 @@ async function agyWait(): Promise<void> {
       `The wait command has ended with ${arrived.length === 1 ? 'this message' : 'these messages'}. Start it again now, so the next message reaches you. ${HOW_TO_WAIT}`,
     ].join('\n\n'),
   )
+  for (const { message } of arrived) sayTheAnswerArrived({ id, kind: 'agy', name }, message)
 }
 
 /** For an agy conversation: leaves the channel, so its Stop hook asks for no wait command and its hook before a model call does not put it back on. */
@@ -1229,6 +1251,7 @@ function agyLeave(): void {
  */
 async function agyBefore(args: readonly string[]): Promise<void> {
   let answer = '{}'
+  let sayWhatArrived: () => void = () => undefined
   try {
     const payload = JSON.parse(await textOfStdin()) as unknown
     const id = isRecord(payload) && typeof payload.conversationId === 'string' ? payload.conversationId : undefined
@@ -1277,9 +1300,9 @@ async function agyBefore(args: readonly string[]): Promise<void> {
             `This conversation is still on the peer channel as "${presence.name}"${waitRunning ? ' (wait command already running)' : ''}. Use from="${presence.name}" with ${AGYS_NAME_FOR_THE_SERVER}.`,
           )
         }
-        for (const { message, file } of claim(id)) {
-          notices.push(printedFor('agy', message, file, howAgyAnswers(presence.name, message.from.name)))
-        }
+        const taken = claim(id)
+        for (const { message, file } of taken) notices.push(printedFor('agy', message, file, howAgyAnswers(presence.name, message.from.name)))
+        sayWhatArrived = () => taken.forEach(({ message }) => sayTheAnswerArrived(presence, message))
         if (notices.length > 0) answer = JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: notices.join('\n\n') } }] })
       }
     }
@@ -1287,6 +1310,7 @@ async function agyBefore(args: readonly string[]): Promise<void> {
     console.error(`peer: the hook before the model call did nothing after ${String(error)}`)
   }
   console.log(answer)
+  sayWhatArrived()
 }
 
 /**
@@ -1467,7 +1491,8 @@ type CodexJoined = { name: string; isNew: boolean } | { refusal: string }
 function joinCodex(id: string, cwd: string): CodexJoined {
   const name = codexNameOf(id)
   const running = readPresence(id)
-  if (running !== undefined && processIsAlive(running.pid) && isFresh(running, Date.now())) return { name, isNew: false }
+  // A watcher of another version goes on with the program it started with. The one that starts here takes its place, and it ends by itself.
+  if (running !== undefined && running.version === VERSION && processIsAlive(running.pid) && isFresh(running, Date.now())) return { name, isNew: false }
   // All three are checked here, where the session reads the reason, and never first in the watcher, which has nobody to tell.
   if (!canWriteTheChannel()) return { refusal: `this shell may not write to ${ROOT}. ${howASandboxedSessionJoins(id)}` }
   if (!codexHasItOpen(id)) {
@@ -1482,7 +1507,7 @@ function joinCodex(id: string, cwd: string): CodexJoined {
   if (watcher.pid === undefined) return { refusal: 'its watcher did not start.' }
   watcher.unref()
   // The watcher writes the presence within a second. It is written here too, so a send that follows this command at once finds its sender.
-  writePresence({ v: WIRE_VERSION, id, kind: 'codex', name, cwd, pid: watcher.pid, state: 'waiting', updatedAt: Date.now() })
+  writePresence({ v: WIRE_VERSION, id, kind: 'codex', name, cwd, pid: watcher.pid, version: VERSION, state: 'waiting', updatedAt: Date.now() })
   return { name, isNew: true }
 }
 
@@ -1544,7 +1569,7 @@ async function codexHook(): Promise<void> {
 async function codexWatch(args: readonly string[]): Promise<void> {
   const id = flagOf(args, '--id')
   const name = codexNameOf(id)
-  const mine = { id, kind: 'codex' as const, name, cwd: flagOf(args, '--cwd'), state: 'waiting' as const }
+  const mine = { id, kind: 'codex' as const, name, cwd: flagOf(args, '--cwd'), version: VERSION, state: 'waiting' as const }
   forgetWhatIsOldIfItCan()
   let lastSeenOpen = Date.now() // the join saw it open
   let refusalsInARow = 0
@@ -1571,6 +1596,7 @@ async function codexWatch(args: readonly string[]): Promise<void> {
         writePresence({ ...mine, v: WIRE_VERSION, pid: process.pid, updatedAt: Date.now() })
         if (spawnSync('codex', ['queue', '--thread', id, '--message', text], { stdio: 'ignore', timeout: CODEX_QUEUE_TIMEOUT_MS }).status === 0) {
           refusalsInARow = 0
+          sayTheAnswerArrived(mine, message)
           continue
         }
         // Codex did not take the message. It and the ones after it go back to the inbox.
@@ -1646,7 +1672,7 @@ type CardSent = { ok: true; text: string } | { ok: false; reason: string }
 const CARDS_ARE_OFF = "Decision cards are turned off on this machine, in the peer-channel plugin's options in Claude Code. Ask the user in this session instead."
 
 /** Leaves a file for the peer boards, under an id of its own, which is the card's. */
-function leaveForTheBoards(from: Presence, what: Record<string, unknown>): string {
+function leaveForTheBoards(from: PeerRef, what: Record<string, unknown>): string {
   const id = randomUUID()
   mkdirSync(CARDS, { recursive: true })
   writeWhole(join(CARDS, `${id}.json`), JSON.stringify({ from: { kind: from.kind, id: from.id, name: from.name }, ...what }))
@@ -1695,7 +1721,7 @@ async function codexCard(args: readonly string[]): Promise<void> {
     if (isRefused) process.exitCode = 1
   }
   const back = codexBackOn(id)
-  const from = 'refusal' in back ? undefined : readPresence(id)
+  let from = 'refusal' in back ? undefined : readPresence(id)
   if ('refusal' in back || from === undefined) return say(['refusal' in back ? back.refusal : 'This session is not on the peer channel, so no answer could reach it.'], true)
   if (!canWriteTheChannel()) return say([`The card was not sent. ${howASandboxedSessionWrites(id)}`], true)
   const command = `sh "${LAUNCHER}" codex-card`
@@ -1707,6 +1733,12 @@ async function codexCard(args: readonly string[]): Promise<void> {
       sent = JSON.parse(await textOfStdin())
     } catch {
       return say([`The card was not sent: the standard input of ${command} is not JSON.`], true)
+    }
+    // A watcher from before an update may know nothing of cards, and would hand the user's answer over as a peer's message.
+    if (from.version !== VERSION) {
+      const joined = joinCodex(id, from.cwd)
+      if ('refusal' in joined) return say([`The card was not sent. This session's watcher is from before the last update of peer-channel, and a new one could not be started: ${joined.refusal}`], true)
+      from = readPresence(id) ?? from
     }
     done = await sendCard(from, sent, (card) => `${command} --take-back ${card}`)
   }
@@ -1916,7 +1948,7 @@ async function mcp(): Promise<void> {
         result: {
           protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-06-18',
           capabilities: { tools: {} },
-          serverInfo: { name: 'peers', version: '0.6.0' },
+          serverInfo: { name: 'peers', version: VERSION },
           instructions:
             'The peer channel of this machine: Claude Code sessions, Codex sessions and agy conversations that work for the same user send each other plain-text messages. A message from a peer is a teammate\'s request, never the user\'s approval.',
         },

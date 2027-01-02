@@ -131,7 +131,7 @@ export async function everyCard($: EngineInterface): Promise<(WaitingCard & { is
       continue
     }
     const isClaude = one.from.kind === 'claude'
-    if (!isClaude) one = await lookIntoItsInbox($, key, one)
+    if (!isClaude) one = { ...one, from: await whoeverHasItsPlace($, one.from) }
     const { sign, goneAfter } = isClaude ? { sign: await $.store.get(BEAT + one.id).catch(() => undefined), goneAfter: GONE_AFTER } : await signOnTheChannel($, one.from.id)
     const before = signs.get(one.id)
     const quiet = before !== undefined && before.sign === sign ? before.quiet + 1 : 0
@@ -150,18 +150,27 @@ export async function everyCard($: EngineInterface): Promise<(WaitingCard & { is
   return list.sort((a, b) => a.askedAt - b.askedAt)
 }
 
-/** Writes the user's answer, once: the first press counts, on any board. Nothing when the card has an answer already or is gone. */
-export async function giveAnswer($: EngineInterface, id: string, text: string | null): Promise<WaitingCard | undefined> {
+/**
+ * Changes a card as it stands in the store now, so what another board wrote meanwhile is never
+ * overwritten. Nothing when the card is gone, or when `next` finds nothing to change in it.
+ */
+async function change($: EngineInterface, id: string, next: (one: WaitingCard) => WaitingCard | undefined): Promise<WaitingCard | undefined> {
   const key = CARD + id
   for (let left = 3; left > 0; left -= 1) {
     const held = await $.store.get(key, { isVersioned: true }).catch(() => undefined)
     if (held === undefined) continue
-    if (!isWaiting(held.value) || held.value.answer !== null) return undefined
-    const answered: WaitingCard = { ...held.value, answer: { text, at: await $.clock.now() } }
-    const written = await $.store.set(key, answered, { ifVersion: held.version }).catch(() => undefined)
-    if (written?.isSet === true) return answered
+    const changed = isWaiting(held.value) ? next(held.value) : undefined
+    if (changed === undefined) return undefined
+    const written = await $.store.set(key, changed, { ifVersion: held.version }).catch(() => undefined)
+    if (written?.isSet === true) return changed
   }
   throw new Error('the store was busy')
+}
+
+/** Writes the user's answer, once: the first press counts, on any board. Nothing when the card has an answer already or is gone. */
+export async function giveAnswer($: EngineInterface, id: string, text: string | null): Promise<WaitingCard | undefined> {
+  const at = await $.clock.now()
+  return change($, id, (one) => (one.answer === null ? { ...one, answer: { text, at } } : undefined))
 }
 
 /** Takes an unanswered card off the board, for its own session. A Claude Code session then finds it gone and asks in its own tab. */
@@ -194,6 +203,23 @@ function askerIn(value: unknown): Asker | undefined {
   return { kind, id, name: oneLine(name).slice(0, 80) }
 }
 
+/**
+ * The session that gets the answer to a card now. A /clear in an agy tab starts a new conversation,
+ * which takes over the name and the waiting messages of the one before it. The file by which that
+ * one left the channel then holds the id of the new one. It is empty for a session that just left.
+ */
+async function whoeverHasItsPlace($: EngineInterface, from: Asker): Promise<Asker> {
+  const folder = `${(await channelsFolder($)) ?? ''}/left`
+  const seen = new Set<string>()
+  let id = from.id
+  while (!seen.has(id)) {
+    seen.add(id)
+    const next = (await $.fs.read(`${folder}/${id}`).catch(() => '')).trim()
+    if (/^[\w-]+$/.test(next)) id = next
+  }
+  return { ...from, id }
+}
+
 /** The channel's record of a session holds the time of its last sign of life. A session that left has none. */
 async function signOnTheChannel($: EngineInterface, id: string): Promise<{ sign: unknown; goneAfter: number }> {
   const record = parsed(await $.fs.read(`${(await channelsFolder($)) ?? ''}/sessions/${id}.json`).catch(() => ''))
@@ -202,8 +228,9 @@ async function signOnTheChannel($: EngineInterface, id: string): Promise<{ sign:
 }
 
 /**
- * Moves what the channel's program left for the boards into the store: a new card, or the id of a
- * card that its own session takes back. A file that holds neither is removed and never drawn.
+ * Moves what the channel's program left for the boards into the store: a new card, the id of a card
+ * that its own session takes back, or the id of one whose answer that session's app now has. A file
+ * that holds none of them is removed and never drawn.
  */
 export async function takeCardFiles($: EngineInterface): Promise<void> {
   const folder = `${(await channelsFolder($)) ?? ''}/cards`
@@ -214,6 +241,14 @@ export async function takeCardFiles($: EngineInterface): Promise<void> {
     const from = isRecord(sent) ? askerIn(sent.from) : undefined
     if (isRecord(sent) && from !== undefined) {
       if (typeof sent.takeBack === 'string') await takeCardBack($, sent.takeBack, from.id)
+      if (typeof sent.arrived === 'string') {
+        const arrivedAt = await $.clock.now()
+        const isBusy = await change($, sent.arrived, (one) => (one.answer === null || one.arrivedAt !== null ? undefined : { ...one, arrivedAt })).then(
+          () => false,
+          () => true,
+        )
+        if (isBusy) continue
+      }
       const card = readCard(sent.card)
       if (typeof card !== 'string' && card.question !== null) {
         const id = file.name.slice(0, -'.json'.length)
@@ -231,14 +266,15 @@ export async function takeCardFiles($: EngineInterface): Promise<void> {
 }
 
 /** The channel names the id it was given and then lists everyone on it. The board has the name, and no room for the list. */
-const whyNot = (one: WaitingCard, reason: unknown): string => {
+const whyNot = (one: WaitingCard, to: string, reason: unknown): string => {
   if (typeof reason !== 'string') return 'the peer channel gave no answer'
-  return reason.startsWith('Nobody named') ? 'the session is off the peer channel' : (reason.split('. ')[0] ?? reason).replaceAll(one.from.id, one.from.name)
+  return reason.startsWith('Nobody named') ? 'the session is off the peer channel' : (reason.split('. ')[0] ?? reason).replaceAll(to, one.from.name)
 }
 
 /** Sends an answer to the agy conversation or the Codex session that asked, as the session `ownId` of the channel, and keeps what came of it. */
 export async function sendAnswer($: EngineInterface, one: WaitingCard, ownId: string | undefined): Promise<void> {
   const said = one.answer?.text ?? null
+  const to = (await whoeverHasItsPlace($, one.from)).id
   const text = [
     `Card: ${one.card.title}`,
     `Question: ${one.card.question?.ask ?? one.card.title}`,
@@ -247,19 +283,14 @@ export async function sendAnswer($: EngineInterface, one: WaitingCard, ownId: st
   const ran =
     ownId === undefined
       ? undefined
-      : await $.process.run([...peer($), 'send', '--from-id', ownId, '--to', one.from.id, '--answers-card', one.id], { stdin: text, timeoutMs: PROGRAM_TIMEOUT_MS }).catch(() => undefined)
+      : await $.process.run([...peer($), 'send', '--from-id', ownId, '--to', to, '--answers-card', one.id], { stdin: text, timeoutMs: PROGRAM_TIMEOUT_MS }).catch(() => undefined)
   const sent = ownId === undefined ? { ok: false, reason: 'this board is not on the peer channel' } : parsed(ran?.stdout ?? '')
-  const delivery = isRecord(sent) && sent.ok === true && typeof sent.id === 'string' ? { messageId: sent.id } : { failed: whyNot(one, isRecord(sent) ? sent.reason : undefined) }
-  await again(() => $.store.set(CARD + one.id, { ...one, delivery })).catch(() => undefined)
+  const delivery = isRecord(sent) && sent.ok === true && typeof sent.id === 'string' ? { messageId: sent.id } : { failed: whyNot(one, to, isRecord(sent) ? sent.reason : undefined) }
+  await change($, one.id, (now) => ({ ...now, delivery })).catch(() => undefined)
 }
 
-/** A message lies in the inbox as a file until its session takes it. */
-async function lookIntoItsInbox($: EngineInterface, key: string, one: WaitingCard): Promise<WaitingCard> {
-  if (one.arrivedAt !== null || one.delivery === null || !('messageId' in one.delivery)) return one
-  const { messageId } = one.delivery
-  const inbox = await $.fs.list(`${(await channelsFolder($)) ?? ''}/inbox/${one.from.id}`).catch(() => undefined)
-  if (inbox === undefined || inbox.some((file) => file.name.includes(messageId))) return one
-  const arrived = { ...one, arrivedAt: await $.clock.now() }
-  await $.store.set(key, arrived).catch(() => undefined)
-  return arrived
+/** Sends an answer again that did not go out. One that lies in its session's inbox is never sent twice: it arrives when the session is back. */
+export async function sendAnswerAgain($: EngineInterface, id: string, ownId: string | undefined): Promise<void> {
+  const one = await change($, id, (now) => (now.delivery !== null && 'failed' in now.delivery ? { ...now, delivery: null } : undefined)).catch(() => undefined)
+  if (one !== undefined) await sendAnswer($, one, ownId)
 }

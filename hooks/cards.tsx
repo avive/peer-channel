@@ -7,7 +7,7 @@ import type { ListedCard, WaitingCard } from '../types'
 import { isOfTheCards, keyAct, ringAfterAPress, ringOnNext } from './card-keys'
 import type { Ring } from './card-keys'
 import { answerOf, askOf } from './card-words'
-import { aBoardIsOnShow, askOnTheBoard, everyCard, forgetCard, giveAnswer, sayABoardIsOnShow, sendAnswer, takeCardBack, takeCardFiles, thisAsker } from './cards-store'
+import { aBoardIsOnShow, askOnTheBoard, everyCard, forgetCard, giveAnswer, sayABoardIsOnShow, sendAnswer, sendAnswerAgain, takeCardBack, takeCardFiles, thisAsker } from './cards-store'
 import { channelsFolder } from './channel'
 import { ago, shortName } from './peers-now'
 
@@ -167,11 +167,12 @@ async function toggle($: EngineInterface, id: string, label: string): Promise<vo
 }
 
 /** What became of an answer, for its line on the board. */
-const fateOf = (one: ListedCard): { text: string; isLost: boolean } => {
-  if (one.arrivedAt !== null) return { text: 'arrived', isLost: false }
-  if (one.delivery !== null && 'failed' in one.delivery) return { text: `not arrived: ${one.delivery.failed}`, isLost: true }
-  if (one.isGone) return { text: 'not arrived: the session is gone', isLost: true }
-  return { text: 'sent, not taken yet', isLost: false }
+const fateOf = (one: ListedCard): { text: string; isLost: boolean; canGoAgain: boolean } => {
+  if (one.arrivedAt !== null) return { text: 'arrived', isLost: false, canGoAgain: false }
+  if (one.delivery !== null && 'failed' in one.delivery) return { text: `not arrived: ${one.delivery.failed}`, isLost: true, canGoAgain: true }
+  if (one.isGone && one.delivery !== null) return { text: 'not taken yet: the session is off the peer channel, and gets it when it is back', isLost: true, canGoAgain: false }
+  if (one.isGone) return { text: 'not arrived: the session is gone', isLost: true, canGoAgain: false }
+  return { text: 'sent, not taken yet', isLost: false, canGoAgain: false }
 }
 
 /**
@@ -294,7 +295,7 @@ export async function drawTheCards($: EngineInterface, { Box, Button, Input, Tex
         </Box>
       )}
       {given.map((one) => {
-        const { text, isLost } = fateOf(one)
+        const { text, isLost, canGoAgain } = fateOf(one)
         return (
           <Box key={`given:${one.id}`} flexDirection="column">
             <Text wrap={isLost ? 'wrap' : 'truncate-end'}>
@@ -304,7 +305,7 @@ export async function drawTheCards($: EngineInterface, { Box, Button, Input, Tex
             </Text>
             {isLost && (
               <Box flexDirection="row" gap={2}>
-                {one.from.kind !== 'claude' && <Button key={`again:${one.id}`} label="Send again" onPress={() => sendAnswer($, one, ownId).then(() => look($))} />}
+                {canGoAgain && <Button key={`again:${one.id}`} label="Send again" onPress={() => sendAnswerAgain($, one.id, ownId).then(() => look($))} />}
                 <Button key={`remove:${one.id}`} label="Remove" onPress={() => forgetCard($, one.id).then(() => look($))} />
               </Box>
             )}

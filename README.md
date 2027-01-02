@@ -330,8 +330,10 @@ the session that asks:
 - **"Close without an answer"** tells the agent not to ask that again. A Claude
   Code session then waits for your next message. agy and Codex go on with what
   does not need the answer.
-- **Under the card** the board says what became of your answer: sent, arrived, or
-  why it did not arrive. An answer to agy or Codex can be sent again there.
+- **Under the card** the board says what became of your answer. "Arrived" means
+  that the app of the session has it. An answer to agy or Codex that could not be
+  sent can be sent again there. One that was sent while its session dropped off
+  the channel waits, and arrives when the session is back.
 
 What the session that asks does meanwhile:
 
@@ -384,8 +386,8 @@ After an update:
 - Start agy again in each open agy tab. A wait command that was running keeps
   the code it started with until it next ends.
 - A Codex session that joined before the update keeps the watcher it started.
-  To move it to the new code, tell it to leave the peer channel and type
-  `$peers` in it.
+  A new one takes its place when the session sends its first card, or when you
+  type `$peers` in it.
 
 Every copy reads and writes the channel's folder in the same format, so
 sessions on the old code and on the new one go on messaging each other
@@ -417,10 +419,11 @@ The channel is the folder `~/.peer-channel`. Nothing else holds its state.
   deletes what is older.
 - `turns/` holds one file per agy conversation that is inside a turn, `homes/`
   one per agy conversation with the agy process that is its home, and `left/`
-  one per agy conversation or Codex session that left the channel.
-- `cards/` holds one file per card of an agy conversation or a Codex session that
-  no board has taken yet. The file `cards-off` is there while the cards are
-  turned off.
+  one per agy conversation or Codex session that left the channel. After a
+  `/clear` in agy that file names the conversation that took the place.
+- `cards/` holds what an agy conversation or a Codex session has for the boards,
+  until one takes it: a card, a card that is taken back, or the word that an
+  answer arrived. The file `cards-off` is there while the cards are turned off.
 - `tabs/` holds one file per agy process with the name its tab holds on the
   channel, and `names/` one per agy conversation that took its name over from
   the conversation before it in the same tab.
@@ -431,8 +434,9 @@ four characters of its id. A Codex session is `codex-` and the last four.
 
 A `/clear` in an agy tab starts a new conversation under a new id. The tab
 keeps its name: at its next prompt the new conversation takes the name over,
-with the messages that waited for the old one, and is told so. A conversation
-that left the channel hands nothing on.
+with the messages that waited for the old one, and is told so. The answer to a
+card that the old one sent reaches it too. A conversation that left the channel
+hands nothing on.
 
 ### One program holds every rule
 
