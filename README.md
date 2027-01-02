@@ -66,8 +66,10 @@ it installs the other two.
 
 - Claude Code 2.1.337 or newer, in a terminal. peer-channel is a mod, a plugin
   whose hooks are a TypeScript module, and older versions lack a part of what it
-  calls: Claude Code 2.1.328 to 2.1.336 installs or keeps peer-channel 0.5.0,
-  which has the channel without the cards. A session with no terminal
+  calls. Claude Code 2.1.328 to 2.1.336 keeps an installed peer-channel 0.5.0,
+  which has the channel without the cards. A new install there says to run
+  `claude update` first, or gives you 0.5.0 where your git reaches GitHub over
+  SSH. A session with no terminal
   (`claude -p`, the SDK, the desktop app, an editor's panel) stays off the
   channel.
 - The Antigravity CLI, `agy`, or the Codex CLI, `codex`, or both.
