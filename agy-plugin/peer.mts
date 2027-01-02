@@ -1445,6 +1445,15 @@ function canWriteTheChannel(): boolean {
 }
 
 /**
+ * Whether this shell runs in Codex's sandbox. A process started here stays in it, and `codex queue`
+ * can't reach Codex from there, so a watcher would deliver nothing. Codex names its sandbox in the
+ * environment, and macOS's does not let `ps` run.
+ */
+function runsInCodexsSandbox(): boolean {
+  return (process.env.CODEX_SANDBOX ?? '') !== '' || spawnSync('ps', ['-o', 'pid=', '-p', String(process.pid)], { stdio: 'ignore' }).status !== 0
+}
+
+/**
  * What the user does for a Codex session whose shell is sandboxed. The session's own sends need the
  * channel's folder, so the same session is opened again with it, and the join and its watcher run
  * outside the sandbox, for that same session.
@@ -1493,8 +1502,13 @@ function joinCodex(id: string, cwd: string): CodexJoined {
   const running = readPresence(id)
   // A watcher of another version goes on with the program it started with. The one that starts here takes its place, and it ends by itself.
   if (running !== undefined && running.version === VERSION && processIsAlive(running.pid) && isFresh(running, Date.now())) return { name, isNew: false }
-  // All three are checked here, where the session reads the reason, and never first in the watcher, which has nobody to tell.
+  // All of this is checked here, where the session reads the reason, and never first in the watcher, which has nobody to tell.
   if (!canWriteTheChannel()) return { refusal: `this shell may not write to ${ROOT}. ${howASandboxedSessionJoins(id)}` }
+  if (runsInCodexsSandbox()) {
+    return {
+      refusal: `this shell runs in Codex's sandbox, where a watcher could not hand a message to Codex, or ps can't run here. Tell the user: while this session is open, they join for it from a shell of their own, with CODEX_THREAD_ID=${id} sh "${LAUNCHER}" codex-join.`,
+    }
+  }
   if (!codexHasItOpen(id)) {
     return {
       refusal: `no Codex process was seen holding its lock file open, so the channel could not tell when the session ends. Either lsof is not installed, or this shell runs in a sandbox that hides Codex's own processes. ${howASandboxedSessionJoins(id)}`,
@@ -1701,13 +1715,27 @@ async function sendCard(from: Presence, sent: unknown, howToTakeItBack: (id: str
   }
 }
 
-/** Has the boards drop a card of the sender's that has no answer yet. */
+/** The conversation that has the place of this one on the channel now, after every /clear of its tab since. Any other session has its own. */
+function whoeverHasThePlaceOf(id: string): string {
+  const seen = new Set<string>()
+  let now = id
+  while (!seen.has(now)) {
+    seen.add(now)
+    const file = join(LEFT, now)
+    const next = existsSync(file) ? readFileSync(file, 'utf8').trim() : ''
+    if (/^[\w-]+$/.test(next)) now = next
+  }
+  return now
+}
+
+/** Has the boards drop a card of the sender's, or of the conversation whose place it took, that has no answer yet. */
 function takeCardBack(from: Presence, id: string): CardSent {
   if (!A_MESSAGE_ID.test(id)) return { ok: false, reason: 'That is not the id of a card. It was printed when the card was sent.' }
   const waiting = join(CARDS, `${id}.json`)
   const sent = readJson(waiting)
   // A card that no board has taken is taken back here. It is its sender's own, or stays.
-  if (isRecord(sent) && isRecord(sent.from) && sent.from.id === from.id) rmSync(waiting, { force: true })
+  const isItsOwn = isRecord(sent) && isRecord(sent.from) && typeof sent.from.id === 'string' && /^[\w-]+$/.test(sent.from.id) && whoeverHasThePlaceOf(sent.from.id) === from.id
+  if (isItsOwn) rmSync(waiting, { force: true })
   else leaveForTheBoards(from, { takeBack: id })
   return { ok: true, text: `Card ${id} is taken back. Where the user had answered it already, the answer still arrives.` }
 }

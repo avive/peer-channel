@@ -387,7 +387,8 @@ After an update:
   the code it started with until it next ends.
 - A Codex session that joined before the update keeps the watcher it started.
   A new one takes its place when the session sends its first card, or when you
-  type `$peers` in it.
+  type `$peers` in it. A session in Codex's sandbox can't start one: its agent
+  then gives you the command to run in a shell of your own.
 
 Every copy reads and writes the channel's folder in the same format, so
 sessions on the old code and on the new one go on messaging each other
@@ -560,9 +561,9 @@ Codex's half is a skill, a copy of the program and one hook.
   `codex-send`, `codex-list` or `codex-card`. Codex gives every shell command
   the session's id in `CODEX_THREAD_ID`.
 - **Stay.** Nothing starts a Codex session's watcher again by itself, and a
-  watcher has nobody to tell when it ends. So `codex-send` and `codex-list`
-  look first: a session whose watcher ended is put back on the channel, and is
-  told so. A session that left is not put back, and none is while joining by
+  watcher has nobody to tell when it ends. So `codex-send`, `codex-list` and
+  `codex-card` look first: a session whose watcher ended is put back on the
+  channel, and is told so. A session that left is not put back, and none is while joining by
   itself is turned off.
 - **Leave.** The agent runs `codex-leave`, which ends the watcher and marks the
   session as having left, so the hook does not put it back on when it is
@@ -616,7 +617,7 @@ there. Each side mends this by itself:
 | Claude Code | The mod, at a `SendMessage` or `ListAgents`              | It starts the watcher at once, waits for the session to be back, then sends or lists.          |
 | agy         | The agent, woken by the wait command's end               | The wait says it was stopped and has the agent start it again.                                  |
 | agy         | The Stop hook, when a turn ends with no wait running     | It has the agent start the wait.                                                               |
-| Codex       | The session's own next `codex-send` or `codex-list`      | It starts the watcher again and says so.                                                       |
+| Codex       | The session's own next send, listing or card             | It starts the watcher again and says so.                                                       |
 | Codex       | Codex's SessionStart hook, at a resume, a clear, a fork  | It joins the session again.                                                                    |
 
 Where a session cannot get back on, it is told the cause and what mends it:

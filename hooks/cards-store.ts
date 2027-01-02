@@ -131,7 +131,7 @@ export async function everyCard($: EngineInterface): Promise<(WaitingCard & { is
       continue
     }
     const isClaude = one.from.kind === 'claude'
-    if (!isClaude) one = { ...one, from: await whoeverHasItsPlace($, one.from) }
+    if (!isClaude) one = { ...one, from: { ...one.from, id: await whoeverHasThePlaceOf($, one.from.id) } }
     const { sign, goneAfter } = isClaude ? { sign: await $.store.get(BEAT + one.id).catch(() => undefined), goneAfter: GONE_AFTER } : await signOnTheChannel($, one.from.id)
     const before = signs.get(one.id)
     const quiet = before !== undefined && before.sign === sign ? before.quiet + 1 : 0
@@ -173,10 +173,15 @@ export async function giveAnswer($: EngineInterface, id: string, text: string | 
   return change($, id, (one) => (one.answer === null ? { ...one, answer: { text, at } } : undefined))
 }
 
-/** Takes an unanswered card off the board, for its own session. A Claude Code session then finds it gone and asks in its own tab. */
+/**
+ * Takes an unanswered card off the board, for its own session, or for the one that has its place
+ * since a /clear. A Claude Code session then finds it gone and asks in its own tab.
+ */
 export async function takeCardBack($: EngineInterface, id: string, session: string): Promise<void> {
   const held = await again(() => $.store.get(CARD + id, { isVersioned: true }))
-  if (isWaiting(held.value) && held.value.from.id === session && held.value.answer === null) await $.store.delete(CARD + id, { ifVersion: held.version })
+  if (!isWaiting(held.value) || held.value.answer !== null) return
+  const isItsOwn = (await whoeverHasThePlaceOf($, held.value.from.id)) === (await whoeverHasThePlaceOf($, session))
+  if (isItsOwn) await $.store.delete(CARD + id, { ifVersion: held.version })
 }
 
 /**
@@ -208,16 +213,16 @@ function askerIn(value: unknown): Asker | undefined {
  * which takes over the name and the waiting messages of the one before it. The file by which that
  * one left the channel then holds the id of the new one. It is empty for a session that just left.
  */
-async function whoeverHasItsPlace($: EngineInterface, from: Asker): Promise<Asker> {
+async function whoeverHasThePlaceOf($: EngineInterface, session: string): Promise<string> {
   const folder = `${(await channelsFolder($)) ?? ''}/left`
   const seen = new Set<string>()
-  let id = from.id
+  let id = session
   while (!seen.has(id)) {
     seen.add(id)
     const next = (await $.fs.read(`${folder}/${id}`).catch(() => '')).trim()
     if (/^[\w-]+$/.test(next)) id = next
   }
-  return { ...from, id }
+  return id
 }
 
 /** The channel's record of a session holds the time of its last sign of life. A session that left has none. */
@@ -274,7 +279,7 @@ const whyNot = (one: WaitingCard, to: string, reason: unknown): string => {
 /** Sends an answer to the agy conversation or the Codex session that asked, as the session `ownId` of the channel, and keeps what came of it. */
 export async function sendAnswer($: EngineInterface, one: WaitingCard, ownId: string | undefined): Promise<void> {
   const said = one.answer?.text ?? null
-  const to = (await whoeverHasItsPlace($, one.from)).id
+  const to = await whoeverHasThePlaceOf($, one.from.id)
   const text = [
     `Card: ${one.card.title}`,
     `Question: ${one.card.question?.ask ?? one.card.title}`,

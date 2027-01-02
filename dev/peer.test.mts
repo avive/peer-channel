@@ -31,6 +31,7 @@ const STARTS_WITH: readonly string[] =
 const CLAUDE = '11111111-1111-4111-8111-111111111111'
 const SENDER = '22222222-2222-4222-8222-222222222222'
 const AGY = '33333333-3333-4333-8333-333333333333'
+const ANOTHER_AGY = '55555555-5555-4555-8555-555555555555'
 const CODEX = '0198a7c2-5d1e-7c43-9a10-4444444444d4'
 /** The name the program gives a Claude Code session with no entry in Claude Code's own list: its folder's name and four characters of its id. */
 const CLAUDES_NAME = 'work-1111'
@@ -409,6 +410,7 @@ test('a wait command that a signal stopped has the agent start it again, one tha
 test('an agy tab keeps its name on the channel and its waiting messages when its conversation is cleared', async (t) => {
   const channel = aChannel(t)
   channel.writePresence(SENDER, 'claude', 'sender')
+  channel.writePresence(ANOTHER_AGY, 'agy', 'agy-5555', { state: 'working' })
   const AFTER_THE_CLEAR = '44444444-4444-4444-8444-444444444444'
   /** agy's hook before the first model call of a turn that a typed input opened, in this process as the agy process: what it answers. */
   const beforeAModelCall = (conversationId: string, lastUserInput: string): string =>
@@ -417,6 +419,8 @@ test('an agy tab keeps its name on the channel and its waiting messages when its
   assert.equal(beforeAModelCall(AGY, 'start').trim(), '{}')
   assert.equal(channel.presence(AGY)?.name, 'agy-3333')
   assert.equal(sendAs(channel, SENDER, 'agy-3333', 'sent before the clear').ok, true)
+  mcpCall(channel, 'card', { from: 'agy-3333', ...A_CARD })
+  const [card] = cardsThatWait(channel)
 
   // The user clears the conversation: agy goes on in the same process under a new conversation id.
   const answered = JSON.parse(beforeAModelCall(AFTER_THE_CLEAR, 'a new start')) as { injectSteps: { systemMessage: { systemMessage: string } }[] }
@@ -431,6 +435,12 @@ test('an agy tab keeps its name on the channel and its waiting messages when its
   assert.equal(readFileSync(join(channel.channel, 'left', AGY), 'utf8'), AFTER_THE_CLEAR)
   assert.deepEqual(channel.waiting(AGY), [])
   assert.equal(channel.taken(AFTER_THE_CLEAR).length, 1)
+
+  // It takes back a card of the cleared one that no board has taken yet. Another conversation can't.
+  mcpCall(channel, 'take_card_back', { from: 'agy-5555', card: card?.id })
+  assert.ok(cardsThatWait(channel).some((one) => one.id === card?.id))
+  mcpCall(channel, 'take_card_back', { from: 'agy-3333', card: card?.id })
+  assert.ok(!cardsThatWait(channel).some((one) => one.id === card?.id))
 
   // A peer that sends to the name reaches the new conversation.
   assert.equal(sendAs(channel, SENDER, 'agy-3333', 'sent after the clear').ok, true)
@@ -743,6 +753,13 @@ test('a card of a Codex session whose watcher is from before an update starts a 
   const old = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
   t.after(() => old.kill('SIGKILL'))
   channel.writePresence(CODEX, 'codex', 'codex-44d4', { pid: old.pid })
+
+  // A watcher started in Codex's sandbox could deliver nothing, so the old one stays and no card goes out.
+  const inTheSandbox = channel.run(['codex-card'], { env: { ...codex.env, CODEX_SANDBOX: 'seatbelt' }, stdin: JSON.stringify(A_CARD) })
+  assert.equal(inTheSandbox.status, 1)
+  assert.match(inTheSandbox.stdout, /^The card was not sent\. .*from a shell of their own, with CODEX_THREAD_ID=.* codex-join\./)
+  assert.equal(channel.presence(CODEX)?.pid, old.pid)
+  assert.deepEqual(cardsThatWait(channel), [])
 
   const sent = channel.run(['codex-card'], { env: codex.env, stdin: JSON.stringify(A_CARD) })
   const now = channel.presence(CODEX)

@@ -371,6 +371,19 @@ test('after a /clear in an agy tab the card stays, and its answer goes to the co
   expect(ran.find((one) => one.argv.includes('send'))?.argv.slice(-4)).toEqual(['--to', 'third', '--answers-card', CARD_ID])
 })
 
+test('after a /clear the conversation that took the place takes the card back, and another one can not', async ($, on) => {
+  const back = (id: string): string => JSON.stringify({ from: { kind: 'agy', id, name: 'agy-3333' }, takeBack: CARD_ID })
+  const from = { kind: 'agy', id: 'cleared', name: 'agy-3333' }
+  const { files, pass, texts } = await start($, on, { files: { [FILE]: sentCard({ from }), [`${CHANNEL}/left/cleared`]: 'second' } })
+  await pass(3)
+  files.set(`${CHANNEL}/cards/back-1.json`, back('another-id'))
+  await pass(1)
+  expect(await texts()).toMatch(/1 card waits/)
+  files.set(`${CHANNEL}/cards/back-2.json`, back('second'))
+  await pass(2)
+  expect(/waits for you/.test(await texts())).toBe(false)
+})
+
 test('an answer that did not go out says why, and can be sent again or removed', async ($, on) => {
   const { pass, ran, texts, press, refuse } = await start($, on, { files: { [FILE]: sentCard() } })
   await pass(3)
